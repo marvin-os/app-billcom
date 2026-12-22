@@ -3,19 +3,20 @@
   "handEdited": true,
   "providerKey": "billcom",
   "displayName": "Bill.com",
-  "docsUrl": "https://developer.bill.com/reference/login",
+  "docsUrl": "https://developer.bill.com/docs/oauth-client-credentials",
   "methods": [
     {
-      "id": "login",
-      "authType": "basic",
+      "id": "api-key",
+      "authType": "api_key",
       "audience": "admin",
-      "label": "Bill.com API user login + developer key",
+      "label": "Bill.com OAuth client credentials (Client ID + Client Secret)",
       "steps": [
-        "In BILL (app.bill.com), create a dedicated API user for Marvin (Settings → Users → Add user) with the AP / AR permissions Marvin should have — a service user keeps activity attributable and a personal password change does not break the connection. Note: MFA-protected operations (creating payments, enabling vendor auto-pay, adding bank accounts) need an MFA-trusted session, which this login cannot establish — leave those to a person",
-        "Generate (or copy) the organization's AP & AR developer key: Settings → Integrations → Manage Developer Keys → Generate developer key (accept the developer terms; it takes up to a minute). The organization ID (begins with 008) is shown at the bottom of the same page",
-        "Open the Bill.com App page in MarvinOS and click Connect. Enter a label (e.g. Production or Sandbox), the API user's sign-in email as Username, its Password, the Organization ID and the Developer key, then Save — MarvinOS vaults all four and signs in to BILL on Marvin's behalf; Marvin never sees the password, the devKey or the session",
-        "Leave API host blank for production (https://gateway.prod.bill.com). For a BILL sandbox organization (developer.bill.com → Sandbox onboarding) enter https://gateway.stage.bill.com and use the sandbox user, organization ID and developer key — sandbox and production share no data",
-        "Never paste any of these values into chat: the only place they go is this Connect form"
+        "Sign in to BILL (app.bill.com) as a user with the admin role in at least one BILL product — OAuth client credentials must be enabled for your organization (ask BILL support if the Connected apps page is missing). The app you create inherits the exact permissions of the user who creates it, so use a dedicated service user or an admin whose AP / AR permissions Marvin should have",
+        "Click the Profile icon → Connected apps → Create app. Choose the scope: \"Full access to my BILL org(s)\" (includes payment creation and funding accounts; requires MFA) or \"Accounting data access\" (vendors, bills, invoices, customers, chart of accounts, … — no payment creation or funding-account updates). Name the app MarvinOS",
+        "Copy the Client ID and the Client Secret — the secret is shown ONCE. An organization may have up to 5 apps; client secrets expire after 2 years (create a new app / secret before then and update the connection); deactivating an app is permanent and revokes every token minted from it",
+        "Open the Bill.com App page in MarvinOS and click Connect. Enter a label (e.g. Production or Sandbox), the Client ID and the Client Secret, then Save — MarvinOS vaults them and exchanges them for a 1-hour access token on every run (POST https://auth.bill.com/authx/token, grant_type=client_credentials); Marvin never sees the secret or the token",
+        "Leave Environment blank for production (https://gateway.prod.bill.com, token from https://auth.bill.com). For a BILL sandbox organization (developer.bill.com → Sandbox onboarding) enter sandbox — the connection then uses https://gateway.stage.bill.com and https://auth.stage.bill.com. Sandbox and production credentials do not work across environments and share no data",
+        "Never paste the Client Secret (or the Client ID) into chat: the only place they go is this Connect form"
       ],
       "fields": [
         {
@@ -23,69 +24,55 @@
           "label": "Connection label",
           "sensitive": false,
           "required": true,
-          "where": "Your choice — name it after the BILL organization / environment this login belongs to (e.g. Production, Sandbox).",
+          "where": "Your choice — name it after the BILL organization / environment this app belongs to (e.g. Production, Sandbox).",
           "format": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$",
-          "helper": "Production and sandbox logins reach different BILL organizations. The label is how Marvin and the Data page tell connections apart.",
+          "helper": "Production and sandbox apps reach different BILL organizations. The label is how Marvin and the Data page tell connections apart.",
           "placeholder": "Production"
         },
         {
-          "name": "username",
-          "label": "Username (API user email)",
+          "name": "clientId",
+          "label": "Client ID",
           "sensitive": false,
           "required": true,
-          "where": "The email address the dedicated BILL API user signs in to app.bill.com with.",
-          "format": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
-          "helper": "Sent by the platform only to POST /connect/v3/login together with the password, organization ID and developer key. Never injected on API calls.",
-          "placeholder": "marvin-api@acme.com"
-        },
-        {
-          "name": "password",
-          "label": "Password",
-          "sensitive": true,
-          "required": true,
-          "where": "The BILL password of that API user. MarvinOS sends it only to POST /connect/v3/login to obtain a sessionId; it is never stored anywhere but the vault.",
-          "helper": "Exchanged by the platform for a BILL API session (sessionId) that is cached for 30 minutes and re-created automatically; BILL expires a session after 35 minutes of inactivity. The sessionId itself is never persisted. A BDC_1101 error means the username / password do not match (or belong to the other environment)."
-        },
-        {
-          "name": "organizationId",
-          "label": "Organization ID",
-          "sensitive": false,
-          "required": true,
-          "where": "BILL web app → Settings → Integrations → Manage Developer Keys — the organization ID is printed at the bottom of that page (it begins with 008).",
-          "format": "^008[A-Za-z0-9]{10,}$",
-          "helper": "Identifies the BILL organization the API user signs in to. Sent only in the login body.",
-          "placeholder": "008XXXXXXXXXXXXXXXX"
-        },
-        {
-          "name": "devKey",
-          "label": "Developer key (devKey)",
-          "sensitive": true,
-          "required": true,
-          "where": "BILL web app → Settings → Integrations → Manage Developer Keys → Generate developer key (sandbox keys come from the sandbox organization's own page).",
+          "where": "BILL web app → Profile icon → Connected apps → the MarvinOS app → Client ID.",
           "format": "^[A-Za-z0-9._-]{8,}$",
-          "helper": "The organization's AP & AR developer key. Sent in the login body and injected by the platform as the `devKey` header on every API call. BDC_1102 means the key is invalid or belongs to the other environment. Rate limits are per developer key: 20,000 calls per hour, 200 logins per hour, 3 concurrent requests per organization."
+          "helper": "Sent by the platform as client_id in the form body of POST /authx/token only (with the client secret); never on API calls.",
+          "placeholder": "your-client-id"
         },
         {
-          "name": "baseUrl",
-          "label": "API host",
+          "name": "clientSecret",
+          "label": "Client Secret",
+          "sensitive": true,
+          "required": true,
+          "where": "Shown once when the app is created (Profile icon → Connected apps → Create app). If it was not saved, create a new app — secrets cannot be re-displayed.",
+          "format": "^[A-Za-z0-9._~+/=-]{8,}$",
+          "helper": "Exchanged by the platform for a 1-hour access token (grant_type=client_credentials, client_id + client_secret in the form body) and refreshed automatically before it expires; Marvin never sees the secret or the token. Client secrets expire after 2 years — BILL then answers the token request with an error and the connection must be updated with a new app's credentials."
+        },
+        {
+          "name": "environment",
+          "label": "Environment (production or sandbox)",
           "sensitive": false,
           "required": false,
-          "where": "Leave blank for production (https://gateway.prod.bill.com). BILL's sandbox gateway is https://gateway.stage.bill.com — use it only with a sandbox user, organization ID and developer key.",
-          "format": "^https://gateway\\.(prod|stage)\\.bill\\.com/?$",
-          "placeholder": "https://gateway.prod.bill.com",
-          "helper": "Defaults to https://gateway.prod.bill.com (production). Set https://gateway.stage.bill.com for a BILL sandbox organization. The skill reaches both hosts and uses whichever the login belongs to; the data-sync adapter reads this field."
+          "format": "^(production|sandbox)$",
+          "where": "Which BILL environment the app was created in. Leave blank (or enter production) for a live BILL organization: API https://gateway.prod.bill.com, token https://auth.bill.com/authx/token. Enter sandbox only for a BILL sandbox organization (developer.bill.com → Sandbox onboarding): API https://gateway.stage.bill.com, token https://auth.stage.bill.com/authx/token. Credentials do not work across environments.",
+          "helper": "Leave blank for production. Enter sandbox only if the app was created in a BILL sandbox organization — MarvinOS then routes the skill to gateway.stage.bill.com and mints the token at auth.stage.bill.com. The data-sync declaration is production-only today (see README).",
+          "placeholder": "production"
         }
       ],
-      "connectedAs": "BILL organization ID",
+      "connectedAs": "BILL organization",
       "reconnect": "api_key",
       "test": {
-        "method": "POST",
-        "path": "/connect/v3/login",
-        "baseUrl": "https://gateway.prod.bill.com",
+        "method": "GET",
+        "path": "/connect/v3/bills?max=1",
         "expect": {
           "status": 200,
-          "note": "Login exchange: JSON body {username, password, organizationId, devKey}; 200 with {sessionId, organizationId, userId, trusted} = healthy; a 4xx JSON array with code BDC_1101 (username/password) or BDC_1102 (developer key) = bad credentials. The recipe test slot carries no body, so the probe is performed by the proxy's login exchange (connection-recipe-probe skips login_exchange connections as test_unsupported_auth), not a generic GET probe. For a sandbox connection the host is https://gateway.stage.bill.com."
+          "note": "Cheapest authenticated read: {results[], nextPage, prevPage} with at most one bill = healthy. The credential is a login-exchange (client_credentials) pair the proxy mints at call time, so connection-recipe-probe skips it as test_unsupported_auth rather than sending a generic GET; when it does run, baseUrl is absent on purpose so the probe uses the host of the connection's provisioned route (production or sandbox per the environment field). 401 = token rejected (secret expired after 2 years, app deactivated, or wrong environment); 403 / a BDC_xxxx error on payment endpoints = the app was created with the Accounting data access scope."
         }
+      },
+      "tokenExchange": {
+        "grant": "client_credentials",
+        "tokenUrl": "https://auth.bill.com/authx/token",
+        "summary": "Client ID + Client Secret (form body, grant_type=client_credentials) are exchanged for a 1-hour access token on every run and refreshed before expiry; the agent never sees them. Sandbox connections use https://auth.stage.bill.com/authx/token."
       }
     }
   ],
@@ -96,5 +83,5 @@
       "user"
     ]
   },
-  "agentGuidance": "Connecting Bill.com means an org admin saving four values on the Bill.com App page in MarvinOS (or through a vault link Marvin sends): the sign-in email and password of a dedicated BILL API user, the organization ID (begins with 008; BILL → Settings → Integrations → Manage Developer Keys, bottom of the page) and the AP & AR developer key from that same page. Tell the user exactly where each value lives and never ask them to paste any of them into chat. The platform exchanges them for a BILL sessionId (POST /connect/v3/login) and injects `sessionId` + `devKey` headers on every call; Marvin never sees the password, the devKey or the session. Production (https://gateway.prod.bill.com) and sandbox (https://gateway.stage.bill.com) are separate organizations with separate users and keys — the optional API host field says which one; ask which the user wants and label the connection accordingly. One login covers the whole organization, so it is normally shared with the organization — check whether a teammate already connected it before asking for a new one. BILL errors are a JSON array of {timestamp, code (BDC_xxxx), severity, category, message}: BDC_1101 = username/password wrong (fix is Update on the same App page), BDC_1102 = developer key invalid, BDC_1109 = session invalid (the proxy re-logs in once; if it persists, reconnect), BDC_1361 = untrusted session (the operation needs an MFA-trusted session — creating payments, vendor auto-pay, bank accounts — which an API login cannot provide; a person must do it in BILL), BDC_1144 = hourly rate limit (20,000 per developer key per hour — wait for the next hour), BDC_1322 = concurrency limit (3 per organization — retry with backoff). BILL now recommends OAuth client credentials over developer keys; existing devKey logins keep working until BILL announces a deprecation."
+  "agentGuidance": "Connecting Bill.com means an org admin saving a BILL developer app's Client ID and Client Secret on the Bill.com App page in MarvinOS (or through a vault link Marvin sends), never pasted into chat. Tell the user exactly where they come from: BILL web app → Profile icon → Connected apps → Create app (admin role in a BILL product required; OAuth client credentials must be enabled for the organization). The app's scope decides what Marvin can do: \"Full access to my BILL org(s)\" includes payment creation and funding accounts (requires MFA to create); \"Accounting data access\" excludes payments and funding-account updates — with such an app BILL answers payment calls with 403 / a BDC_xxxx error, and the fix is a new app with full access, not a retry. The token also inherits the exact permissions of the user who created the app. Client secrets expire after 2 years (BILL then rejects the token request → Update the connection with a new app's credentials); deactivating an app in BILL is permanent and revokes every token — the connection must be re-created from a new app. MarvinOS exchanges the credential for the access token itself (grant_type=client_credentials at https://auth.bill.com/authx/token, sandbox https://auth.stage.bill.com/authx/token) and refreshes it automatically; Marvin never sees the secret or the token. Production (gateway.prod.bill.com) and sandbox (gateway.stage.bill.com) are separate organizations with separate apps — the optional Environment field (blank = production, or sandbox) says which one; ask which the user wants and label the connection accordingly. One app covers the whole organization, so it is normally shared with the organization — check whether a teammate already connected it before asking for a new one. BILL errors are a JSON array of {timestamp, code (BDC_xxxx), severity, category, message}: 401 = token rejected (expired secret, deactivated app, wrong environment → Update on the same App page), BDC_1361 = the operation needs an MFA-trusted session (creating payments, vendor auto-pay, bank accounts — a person must do it in BILL), BDC_1144 = hourly rate limit (20,000 per app per hour — wait for the next hour), BDC_1322 = concurrency limit (3 per organization — retry with backoff). Legacy developer-key / sessionId logins are deprecated by BILL and not used by this app."
 }

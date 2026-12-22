@@ -7,7 +7,7 @@
  * Mirrors the parts of the core repo's validators (app-manifest-schema.js,
  * connection-requirements-lint.js, connection-recipe-schema.js,
  * check-recipes.js) that can be expressed without the core checkout, plus
- * cross-file invariants specific to a single-skill login-exchange app:
+ * cross-file invariants specific to a single-skill OAuth client-credentials app:
  *
  *   - every JSON manifest parses;
  *   - app-manifest.json required fields / enums (schemaVersion 2, slug, name,
@@ -15,14 +15,20 @@
  *   - app.skills[] names ↔ skills/<name>/ directories ↔ skill manifest name;
  *   - routes[].auth.secretName ⊆ setup.secrets[].name (apiKey routes);
  *   - routes[].auth.type "loginExchange": the block skill-route-sync.js
- *     loginExchangeRule needs (loginPath|loginUrl|tokenUrl, bodyTemplate,
- *     tokenPath, fields → setup.secrets) and every `{{field}}` placeholder in
- *     bodyTemplate is a declared field; `auth.additionalHeaders[]` (the
- *     devKey header, same shape as Xero's xero-tenant-id) each name a
- *     headerName, a secretName ⊆ setup.secrets and a connectionField;
+ *     loginExchangeRule needs (loginPath|loginUrl|tokenUrl, bodyTemplate +
+ *     tokenPath for a custom grant, fields → setup.secrets); for the OAuth
+ *     grants (client_credentials / password / jwt_bearer, login-exchange.ts
+ *     OAUTH_GRANTS) an absolute https tokenUrl whose host ⊆ requires.apis and
+ *     the `clientId` / `clientSecret` fields the proxy's form body needs;
+ *     every `{{field}}` placeholder in bodyTemplate is a declared field;
+ *     `auth.additionalHeaders[]` each name a headerName, a secretName ⊆
+ *     setup.secrets and a connectionField;
  *   - loginExchange.fields keys and additionalHeaders[].connectionField ⊆
  *     the requirement's fieldShape.fields (connection-route-sync.js resolves
  *     each placeholder from the connection field of the same name);
+ *   - routes[].environment (connection-route-sync.js ROUTE_ENVIRONMENTS:
+ *     production | sandbox) — when any route declares one, the requirement
+ *     and the recipe carry a non-sensitive `environment` field;
  *   - routes[].baseUrl hosts ⊆ requires.apis;
  *   - requiredConnections providerKey ↔ connections/<providerKey>/ recipe;
  *   - recipe method authType satisfies the requirement's authentication type;
@@ -32,11 +38,13 @@
  *     login pair has no single secret);
  *   - app.dataSources[] (engine "declared") ↔ sources/<source>/marvinos-source.json
  *     (source-declaration-schema.js invariants: identity = app slug, https
- *     baseUrl, auth references resolve to recipe fields, closed resource
- *     vocabulary, one-level parent fan-out using {parent.<field>});
- *     EXTENSION (not in core yet): auth.scheme "loginExchange" with the
- *     field list of mbx-proxy's LoginExchangeAuthRule + a top-level `_note`
- *     — see README "Data sync — core change required";
+ *     baseUrl, closed top-level / auth / resource vocabulary, auth references
+ *     resolve to recipe fields, oauth2_client_credentials with an https
+ *     literal tokenUrl, one-level parent fan-out using {parent.<field>}).
+ *     ONE deliberate divergence, reported as a labelled WARNING rather than
+ *     an error: core's validateTokenUrl requires the tokenUrl host to equal
+ *     the baseUrl host, and BILL mints tokens on auth.bill.com for an API on
+ *     gateway.prod.bill.com — see README "Data sync — one core rule to relax";
  *   - SKILL.md frontmatter `name` matches the skill directory;
  *   - `node skills/<skill>/<cli>.js --help` exits 0.
  *
@@ -50,9 +58,13 @@ const { spawnSync } = require("child_process");
 const ROOT = path.resolve(__dirname, "..");
 const errors = [];
 const checks = [];
+const warnings = [];
 
 function ok(msg) {
   checks.push(msg);
+}
+function warn(msg) {
+  warnings.push(msg);
 }
 function err(msg) {
   errors.push(msg);
@@ -147,7 +159,13 @@ const requirements = []; // { providerKey, requirementSlug, type, scopes, fields
 const allSecretFields = new Set(); // connectionField names referenced by routes (apiKey primary + additionalHeaders)
 const loginExchangeFields = new Set(); // loginExchange.fields keys — must be connection field names (connection-route-sync.js)
 const appSecretNames = new Set(); // setup.secrets[].name across skills
+const skillTokenUrls = []; // loginExchange.tokenUrl of every route (declared source must use the production one)
 let hasLoginExchangeRoute = false;
+// connection-route-sync.js: a route group with `environment` is provisioned only for connections whose
+// non-secret `environment` field (ENVIRONMENT_FIELD) has the same value; blank/unknown = production.
+const ROUTE_ENVIRONMENTS = ["production", "sandbox"];
+const ENVIRONMENT_FIELD = "environment";
+let hasEnvironmentRoute = false;
 const FIELD_PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g; // login-exchange.ts FIELD_PLACEHOLDER_RE
 
 function templateFieldNames(value, out = new Set()) {
@@ -161,7 +179,7 @@ function templateFieldNames(value, out = new Set()) {
  * Mirror of skill-route-sync.js loginExchangeRule's completeness check plus the
  * cross-file facts it cannot see (setup.secrets, requirement fields).
  */
-function checkLoginExchangeAuth(auth, label, secretNames) {
+function checkLoginExchangeAuth(auth, label, secretNames, apis) {
   const lx = auth.loginExchange;
   if (!lx || typeof lx !== "object" || Array.isArray(lx)) return err(`${label}: loginExchange auth needs an auth.loginExchange object`);
   const grant = typeof lx.grant === "string" ? lx.grant : "custom";
@@ -169,6 +187,22 @@ function checkLoginExchangeAuth(auth, label, secretNames) {
   const oauthGrant = grant !== "custom";
   if (typeof lx.loginPath !== "string" && typeof lx.loginUrl !== "string" && typeof lx.tokenUrl !== "string") err(`${label}: loginExchange needs loginPath, loginUrl or tokenUrl`);
   if (typeof lx.loginPath === "string" && !lx.loginPath.startsWith("/")) err(`${label}: loginExchange.loginPath must start with / (resolved against the route host)`);
+  if (typeof lx.tokenUrl === "string") skillTokenUrls.push(lx.tokenUrl);
+  for (const k of ["loginUrl", "tokenUrl"]) {
+    if (lx[k] === undefined) continue;
+    let u = null;
+    try { u = new URL(lx[k]); } catch { /* reported below */ }
+    if (!u || u.protocol !== "https:" || /[{}]/.test(u.host)) err(`${label}: loginExchange.${k} must be an absolute https URL with a literal host`);
+    else if (!apis.has(u.host)) err(`${label}: loginExchange.${k} host "${u.host}" is not in requires.apis (the proxy must be allowed to reach the token endpoint)`);
+  }
+  if (oauthGrant && grant !== "jwt_bearer") {
+    // login-exchange.ts prepareLoginRequest: client_credentials / password require() clientId (+ clientSecret for client_credentials).
+    for (const f of grant === "password" ? ["clientId", "username", "password"] : ["clientId", "clientSecret"]) {
+      if (!lx.fields || typeof lx.fields !== "object" || !(f in lx.fields)) err(`${label}: loginExchange grant "${grant}" needs fields.${f} (login-exchange.ts prepareLoginRequest)`);
+    }
+    if (lx.bodyFormat !== undefined && !["form", "json"].includes(lx.bodyFormat)) err(`${label}: loginExchange.bodyFormat must be form|json`);
+    if (lx.clientAuth !== undefined && !["body", "basic_header"].includes(lx.clientAuth)) err(`${label}: loginExchange.clientAuth must be body|basic_header`);
+  }
   if (!oauthGrant && (!lx.bodyTemplate || typeof lx.bodyTemplate !== "object")) err(`${label}: loginExchange.bodyTemplate object required for a custom grant`);
   if (!oauthGrant && !(typeof lx.tokenPath === "string" && lx.tokenPath)) err(`${label}: loginExchange.tokenPath required for a custom grant`);
   const fields = lx.fields && typeof lx.fields === "object" && !Array.isArray(lx.fields) ? lx.fields : null;
@@ -261,6 +295,10 @@ for (const skill of skillDirs) {
       err(`${label}: baseUrl "${r.baseUrl}" is not a URL`);
     }
     if (host && !apis.has(host)) err(`${label}: baseUrl host "${host}" is not in requires.apis`);
+    if (r.environment !== undefined) {
+      if (!ROUTE_ENVIRONMENTS.includes(r.environment)) err(`${label}: environment must be one of ${ROUTE_ENVIRONMENTS.join("|")} (connection-route-sync.js ROUTE_ENVIRONMENTS)`);
+      else hasEnvironmentRoute = true;
+    }
     if (r.auth) {
       if (r.auth.type === "oauth") {
         if (!oauthNames.has(r.auth.oauthName)) err(`${label}: auth.oauthName "${r.auth.oauthName}" not declared in setup.oauth`);
@@ -269,7 +307,7 @@ for (const skill of skillDirs) {
         if (r.auth.type === "apiKey" && !r.auth.in && !r.auth.headerName) err(`${label}: apiKey auth needs headerName (or in: "query" + paramName)`);
         if (r.auth.connectionField) allSecretFields.add(r.auth.connectionField);
       } else if (r.auth.type === "loginExchange") {
-        checkLoginExchangeAuth(r.auth, label, secretNames);
+        checkLoginExchangeAuth(r.auth, label, secretNames, apis);
       } else {
         err(`${label}: unknown auth.type "${r.auth.type}"`);
       }
@@ -305,6 +343,11 @@ for (const skill of skillDirs) {
       const fieldNames = ((rc.fieldShape && rc.fieldShape.fields) || []).map((f) => f.name);
       for (const cf of allSecretFields) if (!fieldNames.includes(cf)) err(`${label}: routes reference connectionField "${cf}" but fieldShape.fields has no such field`);
       for (const lf of loginExchangeFields) if (!fieldNames.includes(lf)) err(`${label}: loginExchange field "${lf}" has no fieldShape field of the same name (connection-route-sync.js resolves {{${lf}}} from the connection field "${lf}")`);
+      if (hasEnvironmentRoute) {
+        const envField = ((rc.fieldShape && rc.fieldShape.fields) || []).find((f) => f.name === ENVIRONMENT_FIELD);
+        if (!envField) err(`${label}: routes declare an environment but fieldShape.fields has no "${ENVIRONMENT_FIELD}" field (connection-route-sync.js reads it to pick the route group)`);
+        else if (envField.sensitive !== false || envField.required !== false) err(`${label}: the "${ENVIRONMENT_FIELD}" field must be non-sensitive and optional (blank = production)`);
+      }
       if (!secretNames.size) err(`${label}: ${rc.connectionAuthenticationType} requirement but setup.secrets[] is empty`);
       for (const f of (rc.fieldShape && rc.fieldShape.fields) || []) if (f.secretName && !secretNames.has(f.secretName)) err(`${label}: field ${f.name} secretName "${f.secretName}" not declared in setup.secrets`);
     }
@@ -394,6 +437,11 @@ for (const r of requirements) {
       else ok(`recipe ${r.providerKey}: fields cover requirement "${r.requirementSlug}"`);
       for (const f of method.fields || []) {
         if (typeof f.sensitive !== "boolean" || typeof f.required !== "boolean" || !f.name || !f.label) err(`connections/${r.providerKey}: field ${f.name} needs name, label, sensitive:boolean, required:boolean`);
+        if (f.name === ENVIRONMENT_FIELD && hasEnvironmentRoute) {
+          if (f.sensitive !== false || f.required !== false) err(`connections/${r.providerKey}: field ${f.name} must be non-sensitive and optional`);
+          const fmt = f.format ? new RegExp(f.format) : null;
+          if (!fmt || !ROUTE_ENVIRONMENTS.every((e) => fmt.test(e)) || fmt.test("staging")) err(`connections/${r.providerKey}: field ${f.name} format must admit exactly ${ROUTE_ENVIRONMENTS.join("|")}`);
+        }
       }
     }
     if (r.type === "oauth2") {
@@ -427,20 +475,30 @@ for (const am of (app && app.authenticationMethods) || []) {
 const REFERENCE_RE = /^(fields|config)\.([a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
 const RESOURCE_NAME_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const POINTER_RE = /^(\/[^/]*)*$/;
-// Core vocabulary (source-declaration-schema.js AUTH_SHAPES) — what the platform accepts today.
-const AUTH_SHAPES = { basic: ["username", "password"], bearer: ["token"], header: ["name", "value"], query: ["name", "value"] };
-// ---- EXTENSION (NOT IN CORE) ------------------------------------------------
-// auth.scheme "loginExchange": the declared engine has no login exchange yet.
-// This repo validates the proposed shape (a transcription of mbx-proxy's
-// LoginExchangeAuthRule, login-exchange.ts) so the declaration is ready the
-// day source-declaration-schema.js + declared.py grow the scheme. Until then
-// the platform REJECTS the declaration ("auth.scheme must be one of basic,
-// bearer, header, query") and sync stays off. README → "Data sync — core change required".
-const LOGIN_EXCHANGE_EXTENSION = {
-  required: ["loginPath", "bodyTemplate", "tokenPath", "header"],
-  optional: ["method", "successStatus", "template", "defaultTtlSeconds", "refreshSkewSeconds", "badCredentials", "additionalHeaders"],
+// Core vocabulary (source-declaration-schema.js AUTH_SHAPES, PR #6888): every key is a
+// fields.<name> / config.<name> reference except the `plain` (literal) ones.
+const AUTH_SHAPES = {
+  basic: { required: ["username", "password"] },
+  bearer: { required: ["token"] },
+  header: { required: ["name", "value"], plain: ["name"] },
+  query: { required: ["name", "value"], plain: ["name"] },
+  oauth2_client_credentials: { required: ["tokenUrl", "clientId", "clientSecret"], optional: ["scope"], plain: ["tokenUrl", "scope"] },
 };
-const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
+const HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+const SCOPE_RE = /^[\x21\x23-\x5b\x5d-\x7e]+( [\x21\x23-\x5b\x5d-\x7e]+)*$/;
+// ---- THE ONE KNOWN DIVERGENCE FROM CORE -------------------------------------
+// source-declaration-schema.js validateTokenUrl (and declared.py _token_endpoint)
+// require the tokenUrl host to EQUAL the baseUrl host. BILL mints tokens on
+// auth.bill.com / auth.stage.bill.com for an API on gateway.prod.bill.com /
+// gateway.stage.bill.com, so core rejects this declaration until the rule is
+// relaxed for literal hosts. Reported as a labelled WARNING, never silently.
+// README → "Data sync — one core rule to relax".
+function splitHttpsUrl(url) {
+  if (typeof url !== "string" || !url.startsWith("https://")) return null;
+  const rest = url.slice("https://".length);
+  const i = rest.indexOf("/");
+  return { host: i === -1 ? rest : rest.slice(0, i), path: i === -1 ? "" : rest.slice(i) };
+}
 const PAGINATION_REQUIRED = { page: ["pageParam", "sizeParam", "size"], offset: ["offsetParam", "limitParam", "size"], cursor: ["cursorParam", "cursorAt"], link: [] };
 const RESOURCE_KEYS = new Set(["name", "path", "primaryKey", "query", "recordsAt", "pagination", "incremental", "parent"]);
 
@@ -466,12 +524,7 @@ for (const ds of dataSources) {
   const d = readJson(rel);
   if (!d) continue;
   const allowedTop = new Set(["version", "source", "connectionProviderKey", "baseUrl", "auth", "defaults", "limits", "resources"]);
-  const usesExtension = d.auth && d.auth.scheme === "loginExchange";
-  if (usesExtension) allowedTop.add("_note"); // extension: the declaration must explain that it is not yet accepted by core
-  for (const k of Object.keys(d)) if (!allowedTop.has(k)) err(`${rel}: unknown top-level key "${k}"`);
-  if (usesExtension && !(typeof d._note === "string" && /not yet|NOT yet|proposed|PROPOSED/.test(d._note) && /source-declaration-schema\.js/.test(d._note))) {
-    err(`${rel}: auth.scheme "loginExchange" is an extension — a top-level "_note" must say it is proposed and not yet in core's source-declaration-schema.js`);
-  }
+  for (const k of Object.keys(d)) if (!allowedTop.has(k)) err(`${rel}: unknown top-level key "${k}" (core's vocabulary is closed — no _note)`);
   if (d.version !== 1) err(`${rel}: version must be 1`);
   if (d.source !== app.slug) err(`${rel}: source "${d.source}" must equal the app slug "${app.slug}"`);
   if (d.connectionProviderKey !== app.slug) err(`${rel}: connectionProviderKey "${d.connectionProviderKey}" must equal the app slug "${app.slug}"`);
@@ -487,60 +540,41 @@ for (const ds of dataSources) {
       else if (fields.get(ref[2])) err(`${rel}: baseUrl placeholder {${m[1]}} names a sensitive field`);
     }
   }
-  const shape = d.auth && AUTH_SHAPES[d.auth.scheme];
-  if (usesExtension) {
-    // ---- EXTENSION: loginExchange (see LOGIN_EXCHANGE_EXTENSION above) ----
-    const a = d.auth;
-    const p = `${rel}: auth (loginExchange EXTENSION)`;
-    const allowed = ["scheme", ...LOGIN_EXCHANGE_EXTENSION.required, ...LOGIN_EXCHANGE_EXTENSION.optional];
-    for (const k of Object.keys(a)) if (!allowed.includes(k)) err(`${p}.${k}: unknown key`);
-    for (const k of LOGIN_EXCHANGE_EXTENSION.required) if (a[k] === undefined) err(`${p}.${k}: required`);
-    if (typeof a.loginPath !== "string" || !a.loginPath.startsWith("/")) err(`${p}.loginPath: must start with / (resolved against baseUrl)`);
-    if (a.method !== undefined && a.method !== "POST") err(`${p}.method: only POST is proposed`);
-    if (!a.bodyTemplate || typeof a.bodyTemplate !== "object" || Array.isArray(a.bodyTemplate)) err(`${p}.bodyTemplate: must be an object`);
-    else {
-      for (const [k, v] of Object.entries(a.bodyTemplate)) {
-        const ref = typeof v === "string" ? REFERENCE_RE.exec(v) : null;
-        if (!ref) { if (typeof v === "string") err(`${p}.bodyTemplate.${k}: string values must be fields.<name> or config.<name> references`); continue; }
-        if (!fields.has(ref[2])) err(`${p}.bodyTemplate.${k}: references "${ref[2]}", not a field of the ${d.connectionProviderKey} recipe`);
-        else if (ref[1] === "config" && fields.get(ref[2])) err(`${p}.bodyTemplate.${k}: config.${ref[2]} names a sensitive field`);
-      }
-    }
-    if (typeof a.tokenPath !== "string" || !a.tokenPath) err(`${p}.tokenPath: dot-path into the login response required`);
-    if (typeof a.header !== "string" || !HEADER_NAME_RE.test(a.header)) err(`${p}.header: must be a header name`);
-    if (a.template !== undefined && !/\{\{secret\}\}/.test(String(a.template))) err(`${p}.template: must contain {{secret}}`);
-    if (a.successStatus !== undefined && (!Array.isArray(a.successStatus) || !a.successStatus.every((s) => Number.isInteger(s) && s >= 200 && s <= 299))) err(`${p}.successStatus: array of 2xx codes`);
-    for (const k of ["defaultTtlSeconds", "refreshSkewSeconds"]) if (a[k] !== undefined && !(Number.isInteger(a[k]) && a[k] > 0)) err(`${p}.${k}: positive integer`);
-    if (a.badCredentials !== undefined) {
-      const b = a.badCredentials;
-      if (!b || typeof b !== "object") err(`${p}.badCredentials: object`);
-      else {
-        for (const k of Object.keys(b)) if (!["status", "codePath", "codes"].includes(k)) err(`${p}.badCredentials.${k}: unknown key`);
-        if (b.codePath !== undefined && (!Array.isArray(b.codes) || !b.codes.length)) err(`${p}.badCredentials.codes[]: required with codePath`);
-      }
-    }
-    if (a.additionalHeaders !== undefined) {
-      if (!Array.isArray(a.additionalHeaders)) err(`${p}.additionalHeaders: array`);
-      for (const h of a.additionalHeaders || []) {
-        if (!h || typeof h !== "object" || typeof h.name !== "string" || !HEADER_NAME_RE.test(h.name)) { err(`${p}.additionalHeaders[]: {name, value} with a header name`); continue; }
-        for (const k of Object.keys(h)) if (!["name", "value"].includes(k)) err(`${p}.additionalHeaders[].${k}: unknown key`);
-        const ref = typeof h.value === "string" ? REFERENCE_RE.exec(h.value) : null;
-        if (!ref) err(`${p}.additionalHeaders[] ${h.name}: value must be fields.<name> or config.<name>`);
-        else if (!fields.has(ref[2])) err(`${p}.additionalHeaders[] ${h.name}: references "${ref[2]}", not a recipe field`);
-        if (a.header && h.name.toLowerCase() === String(a.header).toLowerCase()) err(`${p}.additionalHeaders[] ${h.name}: collides with the token header`);
-      }
-    }
-    if (!errors.some((e) => e.startsWith(p))) ok(`${rel}: auth.scheme "loginExchange" — EXTENSION shape (not accepted by core yet; see README)`);
-  } else if (!shape) err(`${rel}: auth.scheme must be one of ${Object.keys(AUTH_SHAPES).join(", ")} (or the loginExchange extension)`);
+  const shape = d.auth && typeof d.auth === "object" ? AUTH_SHAPES[d.auth.scheme] : undefined;
+  if (!shape) err(`${rel}: auth.scheme must be one of ${Object.keys(AUTH_SHAPES).join(", ")}`);
   else {
-    for (const k of Object.keys(d.auth)) if (k !== "scheme" && !shape.includes(k)) err(`${rel}: auth.${k}: unknown key`);
-    for (const k of shape) {
-      if (d.auth[k] === undefined) { err(`${rel}: auth.${k} required for scheme "${d.auth.scheme}"`); continue; }
+    const optional = shape.optional || [];
+    const plain = shape.plain || [];
+    for (const k of Object.keys(d.auth)) if (k !== "scheme" && !shape.required.includes(k) && !optional.includes(k)) err(`${rel}: auth.${k}: unknown key`);
+    for (const k of [...shape.required, ...optional]) {
+      if (d.auth[k] === undefined) { if (!optional.includes(k)) err(`${rel}: auth.${k} required for scheme "${d.auth.scheme}"`); continue; }
       if (k === "name") continue;
+      if (k === "tokenUrl") {
+        // source-declaration-schema.js validateTokenUrl, minus the same-host rule (see below).
+        const parts = splitHttpsUrl(d.auth.tokenUrl);
+        if (!parts) { err(`${rel}: auth.tokenUrl must be a string starting with https://`); continue; }
+        if (!HOSTNAME_RE.test(parts.host)) err(`${rel}: auth.tokenUrl host must be a literal hostname (this bundle deliberately uses no placeholder host)`);
+        if (/[{}?#\s]/.test(parts.path)) err(`${rel}: auth.tokenUrl path must not contain a placeholder, query, fragment or whitespace`);
+        const base = splitHttpsUrl(d.baseUrl);
+        if (base && HOSTNAME_RE.test(parts.host) && base.host !== parts.host) {
+          warn(`CORE SAME-HOST RULE — ${rel}: auth.tokenUrl host "${parts.host}" ≠ baseUrl host "${base.host}". core's source-declaration-schema.js validateTokenUrl + declared.py _token_endpoint REJECT this today ("host must be the $.baseUrl host"); bundle ingestion will refuse the data source until the rule is relaxed for literal hosts (README → "Data sync — one core rule to relax"). Skill + connection are unaffected.`);
+        }
+        continue;
+      }
+      if (k === "scope") { if (typeof d.auth.scope !== "string" || !SCOPE_RE.test(d.auth.scope)) err(`${rel}: auth.scope must be one or more space-separated scope tokens`); continue; }
+      if (plain.includes(k)) continue;
       const ref = REFERENCE_RE.exec(String(d.auth[k]));
       if (!ref) err(`${rel}: auth.${k} must be fields.<name> or config.<name>`);
       else if (!fields.has(ref[2])) err(`${rel}: auth.${k} references "${ref[2]}", not a field of the ${d.connectionProviderKey} recipe`);
       else if (ref[1] === "config" && fields.get(ref[2])) err(`${rel}: auth.${k} config.${ref[2]} names a sensitive field`);
+    }
+    if (d.auth.scheme === "oauth2_client_credentials" && !errors.some((e) => e.startsWith(`${rel}: auth`))) {
+      const secretRef = REFERENCE_RE.exec(String(d.auth.clientSecret));
+      if (secretRef && !fields.get(secretRef[2])) err(`${rel}: auth.clientSecret should reference a sensitive recipe field (${secretRef[2]} is not)`);
+      // The skill's proxy exchange and the declaration must agree on the production token endpoint.
+      const prodTokenUrls = new Set(skillTokenUrls.filter((u) => /\.prod\.|auth\.bill\.com/.test(u) && !/stage/.test(u)));
+      if (prodTokenUrls.size && !prodTokenUrls.has(d.auth.tokenUrl)) err(`${rel}: auth.tokenUrl "${d.auth.tokenUrl}" differs from the skill's production loginExchange.tokenUrl (${[...prodTokenUrls].join(", ")})`);
+      ok(`${rel}: auth.scheme "oauth2_client_credentials" — keys, references, https literal tokenUrl (same-host rule: see warning)`);
     }
   }
   const defaultsPagination = d.defaults && d.defaults.pagination;
@@ -601,5 +635,5 @@ if (errors.length) {
   for (const e of errors) console.error(`  - ${e}`);
   process.exit(1);
 }
-if (hasLoginExchangeRoute) console.log("\n⚠ sources/billcom uses the loginExchange EXTENSION: core's source-declaration-schema.js + declared.py must add the scheme before data sync can run (README → Data sync — core change required)");
-console.log(`\n✓ app-billcom: ${checks.length} checks passed`);
+for (const w of warnings) console.log(`\n⚠ WARNING: ${w}`);
+console.log(`\n✓ app-billcom: ${checks.length} checks passed${warnings.length ? `, ${warnings.length} warning(s)` : ""}`);

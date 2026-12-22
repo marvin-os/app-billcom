@@ -4,17 +4,21 @@
 platform an organization pays vendors and bills customers with — in
 MarvinOS. Bundles the `billcom` skill (a dependency-free Node CLI,
 `skills/billcom/billcom.js`, over the AP/AR surface of the
-[BILL v3 API](https://developer.bill.com/reference/login); reads fully
-documented, writes confirm-first) and the `billcom` **read-only data source**
-declaration (`sources/billcom/marvinos-source.json`: vendors, bills,
-invoices, customers, payments, received payments, vendor credits, credit
-memos, chart of accounts, bill documents → `t_<org>_billcom`) — the latter
-**pending a core change** (see [Data sync — core change required](#data-sync--core-change-required)).
+[BILL v3 API](https://developer.bill.com/docs/oauth-client-credentials); reads
+fully documented, writes confirm-first; auth = BILL's recommended **OAuth
+client credentials**, exchanged by the platform) and the `billcom`
+**read-only data source** declaration (`sources/billcom/marvinos-source.json`:
+vendors, bills, invoices, customers, payments, received payments, vendor
+credits, credit memos, chart of accounts, bill documents → `t_<org>_billcom`)
+— the latter **pending one core rule relaxation** (see
+[Data sync — one core rule to relax](#data-sync--one-core-rule-to-relax)).
 
 ## What it covers
 
 - **Session:** `health` (unauthenticated), `whoami` (`/login/session`:
-  organizationId, userId, mfaStatus), `org` (the organization profile).
+  organizationId, userId, mfaStatus — documented for the legacy login,
+  unverified with a Bearer token), `org [organizationId]` (the organization
+  profile).
 - **AP:** vendors (list / get / create / update / archive); bills (list / get
   / create / update / archive, embedded line items, `pending-approvals`,
   approve / deny); AP payments (list / get / create); vendor credits;
@@ -32,9 +36,10 @@ memos, chart of accounts, bill documents → `t_<org>_billcom`) — the latter
 - **Writes (gated behind `--allow-write`, `--dry-run` to preview):**
   `vendors create|update|archive`, `bills create|update|archive|approve`,
   `invoices create|update`, `payments create`, `documents upload`.
-  `payments create` needs an **MFA-trusted session** that an API login
-  cannot establish — BILL answers `BDC_1361`; it is routed so the agent can
-  explain why, not to move money unattended.
+  `payments create` needs a **"Full access" app** (an "Accounting data
+  access" app gets 403 / a BDC error) **and an MFA-trusted session** that a
+  client-credentials token does not carry — BILL answers `BDC_1361`; it is
+  routed so the agent can explain why, not to move money unattended.
 
 Not covered: Spend & Expense (different token / API family), Accountant
 Console and partner operations, webhooks (no receiver), bank-account /
@@ -43,51 +48,61 @@ endpoints, network invitations, exports.
 
 ## Credential (entered once on the Bill.com App page)
 
-- **Bill.com API user login + developer key** — four values, all from the
-  BILL web app: the sign-in **email** and **password** of a dedicated API
-  user (Settings → Users), the **organization ID** (begins with `008`;
-  Settings → Integrations → Manage Developer Keys, bottom of the page) and
-  the organization's **AP & AR developer key** (`devKey`, same page).
-  Vaulted as the `billcom` Connection (`label`, `username`, `password`,
-  `organizationId`, `devKey`, optional `baseUrl`), shared org-wide by
-  default or per user. `mbx-proxy` performs the login exchange on the wire
-  (`POST /connect/v3/login` → `sessionId`, cached 30 minutes, re-login 5
-  minutes before that and once on a 401; BILL idles sessions out after 35
-  minutes and returns no expiry) and injects `sessionId: <session>` plus
-  `devKey: <key>`; the CLI sends the `sessionId: proxy-internal` and
-  `devKey: proxy-internal` sentinels and never handles a credential.
-- **Environment:** production is `https://gateway.prod.bill.com`; a BILL
-  sandbox organization lives at `https://gateway.stage.bill.com` with its
-  own user, organization ID and key (no shared data). The optional
-  `baseUrl` field records which one; the skill routes both hosts
-  (RetailReady pattern) and the CLI picks the sandbox with `--base-url` /
+- **Bill.com OAuth client credentials** — BILL's recommended auth for AP/AR
+  (the developer-key / `sessionId` login is legacy with a deprecation
+  planned; OAuth client credentials are *not* available to BILL partners /
+  app-partner integrations / webhooks). An org admin creates a developer
+  app in the BILL web app: **Profile icon → Connected apps → Create app**,
+  choosing the scope **"Full access to my BILL org(s)"** (includes payment
+  creation and funding accounts; requires MFA) or **"Accounting data
+  access"** (no payment creation / funding-account updates). The **Client
+  ID** and **Client Secret** are shown once. Up to 5 apps per org; secrets
+  expire after **2 years**; deactivating an app is **permanent** and revokes
+  its tokens; "OAuth client credentials must be enabled for your
+  organization" and the creator needs the admin role in at least one BILL
+  product. The token inherits the exact permissions of the user who created
+  the app.
+- Vaulted as the `billcom` Connection (`label`, `clientId`, `clientSecret`,
+  optional `environment`), shared org-wide by default or per user.
+  `mbx-proxy` performs the exchange on the wire — `POST
+  https://auth.bill.com/authx/token` (sandbox
+  `https://auth.stage.bill.com/authx/token`), body
+  `application/x-www-form-urlencoded`
+  `grant_type=client_credentials&client_id=…&client_secret=…` → 200
+  `{access_token, expires_in: 3600, token_type: "Bearer"}` — caches the
+  token per credential, refreshes 5 minutes before `expires_in` and once on
+  a 401, and injects `Authorization: Bearer <token>`. The CLI sends
+  `Authorization: Bearer proxy-internal` and never handles a credential.
+  There are **no** `devKey` / `sessionId` headers.
+- **Environment:** production is `https://gateway.prod.bill.com` (token
+  from `auth.bill.com`); a BILL sandbox organization lives at
+  `https://gateway.stage.bill.com` (token from `auth.stage.bill.com`) with
+  its own app — credentials do not work across environments and share no
+  data. The optional non-secret `environment` field (`production` default /
+  `sandbox`, the Paylocity pattern from PR #6538) picks which route group
+  `connection-route-sync.js` provisions, so the token host follows the API
+  host automatically; the CLI picks the sandbox with `--base-url` /
   `BILLCOM_BASE_URL`.
-- **OAuth note:** BILL now recommends **OAuth client credentials**
-  (`POST https://auth.bill.com/authx/token`, sandbox
-  `https://auth.stage.bill.com/authx/token`, 1-hour `access_token`, created
-  under Profile → Connected apps) and calls developer-key logins "legacy —
-  continue to work, deprecation will be announced". This bundle implements
-  the login as requested; migrating is a manifest change to
-  `loginExchange.grant: "client_credentials"` + `tokenUrl` (the Xero shape)
-  with `clientId` / `clientSecret` connection fields and `Authorization:
-  Bearer {{secret}}` — the `devKey` header then goes away.
 
 Errors are a **JSON array** of `{timestamp, code BDC_xxxx, severity,
-category, message}`. Rate limits are per developer key: 20,000 calls / hour
-(`BDC_1144`), 200 logins / hour, 3 concurrent requests per organization
-(`BDC_1322`). The CLI retries 429 / 5xx / `BDC_1322` with bounded backoff
-honouring `Retry-After` (exit 6 when it gives up; `BDC_1144` is not retried).
-401 / 407 / `BDC_1109` (session invalid) / `BDC_1101` / `BDC_1102` → reconnect
-(exit 4); `BDC_1361` → MFA-trusted session required (exit 1 with guidance).
+category, message}`. Rate limits: 20,000 calls / hour per app
+(`BDC_1144`), 3 concurrent requests per organization (`BDC_1322`). The CLI
+retries 429 / 5xx / `BDC_1322` with bounded backoff honouring `Retry-After`
+(exit 6 when it gives up; `BDC_1144` is not retried). 401 / 407 (token
+rejected: expired secret, deactivated app, wrong environment) → reconnect
+(exit 4); 403 → scope / permission guidance; `BDC_1361` → MFA-trusted
+session required (exit 1 with guidance).
 
 ## Skill
 
-`skills/billcom/` — two route groups, one per host (`https://gateway.prod.bill.com`,
-`https://gateway.stage.bill.com`; host-only `baseUrl`, every path carries
-`/connect/v3`), both with `auth.type: "loginExchange"` injecting the
-exchanged session into header `sessionId` (template `{{secret}}`, not
-Bearer) and `auth.additionalHeaders` injecting the vaulted `devKey`. 44
-endpoints are routed per host:
+`skills/billcom/` — two route groups, one per environment
+(`environment: "production"` → `https://gateway.prod.bill.com` + token
+`https://auth.bill.com/authx/token`; `environment: "sandbox"` →
+`https://gateway.stage.bill.com` + `https://auth.stage.bill.com/authx/token`;
+host-only `baseUrl`, every path carries `/connect/v3`), both with
+`auth.type: "loginExchange"`, `grant: "client_credentials"`, injecting the
+minted token as `Authorization: Bearer {{secret}}`. 44 endpoints are routed
+per group:
 
 | Read | Write (confirm with the user first) |
 |---|---|
@@ -103,7 +118,7 @@ endpoints are routed per host:
 | `GET /connect/v3/documents/bills/{billId}`, `GET /connect/v3/documents/{documentId}`, `GET /connect/v3/documents/upload-status` | `POST /connect/v3/documents/bills/{billId}` (octet-stream, `?name=`) |
 | `GET /connect/v3/funding-accounts/banks`, `GET /connect/v3/users`, `GET /connect/v3/recurringbills` | |
 
-CLI: `health` · `whoami` · `org` · `vendors list|get|create|update|archive` ·
+CLI: `health` · `whoami` · `org [organizationId]` · `vendors list|get|create|update|archive` ·
 `bills list|get|create|update|archive|pending-approvals|approve` ·
 `invoices list|get|create|update` · `customers list|get` ·
 `payments list|get|create` · `received-payments list|get` ·
@@ -112,49 +127,44 @@ CLI: `health` · `whoami` · `org` · `vendors list|get|create|update|archive` �
 `funding-accounts list` · `users list` · `recurring-bills list`
 (`node skills/billcom/billcom.js --help`).
 
-### Manifest shape: login exchange + extra static header
+### Manifest shape: OAuth client credentials via the proxy
 
 The route `auth` block is what `skill-route-sync.js` → `loginExchangeRule`
-and `connection-route-sync.js` compile to proxy rules
-(`[login_exchange, header]`):
+compiles to a `login_exchange` proxy rule (the Extensiv shape):
 
 ```json
+"environment": "production",
 "auth": {
   "type": "loginExchange",
-  "headerName": "sessionId",
-  "template": "{{secret}}",
+  "headerName": "Authorization",
+  "template": "Bearer {{secret}}",
   "resolveOrder": ["organization", "user", "global"],
   "loginExchange": {
-    "loginPath": "/connect/v3/login",
-    "method": "POST",
-    "bodyTemplate": { "username": "{{username}}", "password": "{{password}}", "organizationId": "{{organizationId}}", "devKey": "{{devKey}}" },
-    "fields": { "username": "billcom-username", "password": "billcom-password", "organizationId": "billcom-organization-id", "devKey": "billcom-dev-key" },
-    "successStatus": [200],
-    "tokenPath": "sessionId",
-    "defaultTtlSeconds": 1800,
-    "refreshSkewSeconds": 300,
-    "badCredentials": { "codePath": "0.code", "codes": ["BDC_1101", "BDC_1102"] }
-  },
-  "additionalHeaders": [
-    { "headerName": "devKey", "secretName": "billcom-dev-key", "connectionField": "devKey", "template": "{{secret}}" }
-  ]
+    "grant": "client_credentials",
+    "tokenUrl": "https://auth.bill.com/authx/token",
+    "fields": { "clientId": "billcom-client-id", "clientSecret": "billcom-client-secret" },
+    "refreshSkewSeconds": 300
+  }
 }
 ```
 
+- For an OAuth grant `login-exchange.ts` builds the RFC 6749 form body itself
+  (`grant_type=client_credentials`, `client_id` / `client_secret` from the
+  `clientId` / `clientSecret` fields) — the defaults `bodyFormat: "form"` and
+  `clientAuth: "body"` are exactly what BILL wants, so neither is set;
+  likewise `tokenPath` defaults to `access_token` and `expiresInPath` to
+  `expires_in` (`effectiveTokenPath` / `effectiveExpiresInPath`), so the
+  3600 s lifetime is honoured without a `defaultTtlSeconds`.
 - `loginExchange.fields` keys **must equal the connection field names**
-  (`connection-route-sync.js`: "every `loginExchange.fields` placeholder is
-  named like the connection field it reads"); `loginPath` is resolved
-  against the route host (`login-exchange.ts`), hence `/connect/v3/login`.
-- `badCredentials.codePath: "0.code"` works because BILL's error body is an
-  array and the proxy's `getPath` walks dot segments (`"0"` indexes it).
-- `additionalHeaders[]` ride beside the login-exchange rule exactly as on an
-  apiKey route (`deriveAuthRules`: `[rule, ...apiKeyHeaderRules(auth).slice(1)]`);
-  per connection they are resolved by `connectionField`
-  (`apiKeyHeaderRules(route.auth, (header, i) => (i === 0 ? null :
-  secretNames[header.connectionField] || null)).slice(1)`) and the route is
-  skipped when it is missing. `injectedHeaderNames` lists both `sessionId`
-  and `devKey` as strip headers, so the CLI's `proxy-internal` placeholders
-  are replaced (`placeholderValues` default).
+  (`connection-route-sync.js` resolves `{{clientId}}` from the connection
+  field `clientId`); `tokenUrl` is absolute, so `requires.apis` lists the
+  auth hosts as well as the gateways.
+- `environment` on the route group + the recipe's non-secret `environment`
+  field: `connection-route-sync.js` (`ROUTE_ENVIRONMENTS`,
+  `routeMatchesEnvironment`) provisions the sandbox group only for a
+  connection whose field says `sandbox`; blank / unknown = production.
+- `injectedHeaderNames` lists `Authorization`, so the CLI's
+  `Bearer proxy-internal` placeholder is replaced.
 
 ## Data source
 
@@ -164,7 +174,7 @@ and `sources/billcom/marvinos-source.json` is the whole sync definition for
 the platform's generic declared-source engine. One run per connection,
 dataset `t_<org>_billcom`, one scheduled snapshot per run, production
 gateway (the declaration's `baseUrl` is static; a sandbox connection would
-need the engine to honour the recipe's `baseUrl` field, which the declared
+need the engine to honour the recipe's `environment` field, which the declared
 schema cannot express for an optional field):
 
 | Table | Endpoint | Publication |
@@ -186,98 +196,117 @@ reads:** the schema's `incremental` block sends `?<param>=<timestamp>`, but
 BILL's form is `filters=updatedTime:gte:"<iso>"` (a composite value), so
 every table is a full snapshot each run. Limits: `maxInFlight 2`,
 `requestsPerSecond 4` (BILL: 3 concurrent per organization, 20,000 / hour
-per developer key).
+per app).
 
-### Data sync — core change required
+### Data sync — one core rule to relax
 
-**The declared-source engine cannot authenticate to BILL today.**
+Core now has the scheme this declaration needs — `auth.scheme:
+"oauth2_client_credentials"` (PR #6888:
 `services/apollo-graphql/prisma/seeds/system-data/source-declaration-schema.js`
-accepts `auth.scheme` ∈ {`basic`, `bearer`, `header`, `query`} only, and
+`AUTH_SHAPES.oauth2_client_credentials` = `tokenUrl` + `clientId` +
+`clientSecret` (+ optional `scope`), and
 `services/data-ingestion/src/data_ingestion/native/declared.py`
-`_authenticate` implements exactly those. BILL has no static credential —
-the four vaulted fields must be exchanged for a `sessionId`. The
-declaration therefore ships with
+`_authenticate` → `_exchange` posting the form body and sending the
+`access_token` as a bearer). The declaration uses it verbatim:
 
 ```json
+"baseUrl": "https://gateway.prod.bill.com/connect/v3",
 "auth": {
-  "scheme": "loginExchange",
-  "loginPath": "/login",
-  "method": "POST",
-  "bodyTemplate": { "username": "fields.username", "password": "fields.password", "organizationId": "fields.organizationId", "devKey": "fields.devKey" },
-  "successStatus": [200],
-  "tokenPath": "sessionId",
-  "header": "sessionId",
-  "template": "{{secret}}",
-  "defaultTtlSeconds": 1800,
-  "refreshSkewSeconds": 300,
-  "badCredentials": { "codePath": "0.code", "codes": ["BDC_1101", "BDC_1102"] },
-  "additionalHeaders": [ { "name": "devKey", "value": "fields.devKey" } ]
+  "scheme": "oauth2_client_credentials",
+  "tokenUrl": "https://auth.bill.com/authx/token",
+  "clientId": "fields.clientId",
+  "clientSecret": "fields.clientSecret"
 }
 ```
 
-plus a top-level `"_note"` saying so. Core currently **rejects** this file
-(`$.auth.scheme: must be one of basic, bearer, header, query`), so bundle
-ingestion will refuse the data source until the scheme exists; the skill
-and connection are unaffected. `scripts/validate.js` here accepts the
-scheme as a clearly labelled extension. The proposed core change, modelled
-on `mbx-proxy/src/transparent-proxy/login-exchange.ts`:
+**One rule still rejects it.** `validateTokenUrl` in
+`source-declaration-schema.js` and `_token_endpoint` in `declared.py` require
+the `tokenUrl` host to **equal the `baseUrl` host** ("a credential is only
+ever sent to the host its connection names"). BILL mints tokens on
+`auth.bill.com` / `auth.stage.bill.com` while the API is
+`gateway.prod.bill.com` / `gateway.stage.bill.com`, so a strictly valid
+declaration is impossible today. Running core's validator against the file
+(`require("…/source-declaration-schema.js").validateSourceDeclaration(decl,
+{ appSlug: "billcom", recipe, builtinSources: [] })`, development version
+of 2026-12-22) returns exactly one error:
 
-1. `source-declaration-schema.js` — add `AUTH_SHAPES.loginExchange` with
-   required `loginPath` (string starting with `/`, resolved against
-   `baseUrl`), `bodyTemplate` (object; string leaves are `fields.<name>` /
-   `config.<name>` references, validated with `checkReference`),
-   `tokenPath` (dot-path), `header` (header name); optional `method`
-   (`POST`), `successStatus` (2xx array, default 200/201/202), `template`
-   (must contain `{{secret}}`, default `{{secret}}`), `defaultTtlSeconds`
-   (default 3600), `refreshSkewSeconds` (default 300), `badCredentials`
-   `{status?, codePath?, codes?}`, `additionalHeaders[{name, value}]`
-   (value a `fields.*` / `config.*` reference). Also whitelist the `_note`
-   key (or drop it from the declaration when the scheme lands).
-2. `declared.py` — in `_authenticate`, for `scheme == "loginExchange"`:
-   render `bodyTemplate` from the credential (`self._value(ref)` per leaf),
-   `POST {base}{loginPath}` with `Content-Type: application/json` through
-   the same host-checked `_send`, accept `successStatus`, read `tokenPath`
-   from the JSON (dot-walk, array indices allowed), set
-   `self._headers[header] = template.replace("{{secret}}", token)` and each
-   `additionalHeaders[].name` from its reference; cache the token for
-   `defaultTtlSeconds - refreshSkewSeconds` and re-login once on an
-   upstream 401 (or when `badCredentials` does not match, raise
-   `SourceUnavailable("declared_invalid_credential")`). Never log the body
-   or the token (same discipline as login-exchange.ts).
-3. Validator parity: this repo's `scripts/validate.js`
-   `LOGIN_EXCHANGE_EXTENSION` block is the field list above — keep it in
-   step with whatever core adopts, then delete the extension branch.
+```
+$.auth.tokenUrl: host "auth.bill.com" must be the $.baseUrl host; a credential is only ever sent to the host its connection names
+```
 
-Alternatively, once the connection migrates to BILL OAuth client
-credentials, the engine still needs a token grant (`client_credentials`),
-i.e. the same scheme with `grant`; there is no static-credential path for
-BILL either way.
+Until it is relaxed, bundle ingestion refuses the data source and sync
+stays off; the skill and the connection are unaffected. `scripts/validate.js`
+here applies every other core rule and prints ONE labelled warning
+(`⚠ WARNING: CORE SAME-HOST RULE …`) for this gap instead of failing. The
+closed top-level vocabulary means no `_note` can be carried in the file —
+this section is the note.
 
-`node scripts/validate.js` checks the declaration against the core rules
-plus the extension; `node --test` pins the read contract above.
+**Proposed relaxation** (keeps the anti-goal intact): allow a *literal*
+(placeholder-free) https `tokenUrl` host that differs from the `baseUrl`
+host **when both hosts are literal hostnames** in the reviewed bundle. A
+literal host in a reviewed declaration is exactly as trusted as the literal
+`baseUrl` — the secret is still only ever posted to a host the bundle names
+in plain text. Placeholder hosts (`{config.<field>}` / `{fields.<field>}`)
+keep the same-host rule, so a connection field can never redirect the secret
+elsewhere.
+
+1. `source-declaration-schema.js` `validateTokenUrl`: compute `literal` for
+   the token host *and* the base host; replace `base.host !== host` with
+   `!(literalToken && literalBase) && base.host !== host` (placeholder on
+   either side → must match exactly as today). Update the doc comment.
+2. `declared.py` `_token_endpoint`: after `_expand_url`, accept
+   `host != self._host` only when the template host contains no `{` (and
+   `self._base_template` host is likewise literal); the exchange still goes
+   through the same egress guard (`_send` / `_Traced`) as every resource
+   request, so the allow-list sees the token host too.
+3. Tests: `services/apollo-graphql/tests/source-declaration-schema.test.js`
+   (the `tokenUrl` cases next to "accepts a fixed host" — add "accepts a
+   literal token host that differs from a literal baseUrl host" and keep
+   "rejects a placeholder token host that differs"), and
+   `services/data-ingestion/tests/test_native_declared.py` (an
+   `oauth2_client_credentials` fixture whose token host ≠ base host must
+   exchange, and a placeholder-host mismatch must still raise
+   `declared_invalid_declaration`).
+
+The sandbox note still applies: the declaration's `baseUrl` and `tokenUrl`
+are production literals; a sandbox connection would need the engine to
+honour the recipe's `environment` field, which the declared schema cannot
+express today — that is a second, smaller gap, not required for production
+sync.
 
 ## Unverified / verified API facts
 
 Verified against the published OpenAPI document
 (`https://developer.bill.com/openapi/bill-v3-api.json`, "BILL v3 API",
-openapi 3.0.1) and the developer guides on 2026-12-22:
+openapi 3.0.1) and the developer guides (including "OAuth client
+credentials") on 2026-12-22:
 
 - Hosts: sandbox `https://gateway.stage.bill.com/connect`, production
   `https://gateway.prod.bill.com/connect` (Sandbox vs Production guide).
-- `POST /v3/login` body `{username, password, organizationId, devKey}`
-  (`devKey`, `organizationId`, `username` required in the schema; `password`
-  optional only because Accountant Console users send `consoleApiToken`
-  instead) → 200 `{sessionId, organizationId, userId, trusted}`. No
-  expiry in the response; sessions expire after 35 minutes of inactivity;
-  `POST /v3/logout` exists. Login rate limit 200 / developer key / hour.
-- Every other call takes `sessionId` and `devKey` as **headers**.
+- **OAuth client credentials** (BILL's recommended auth for AP/AR; devKey /
+  sessionId is legacy, deprecation planned; not supported for BILL partners
+  / app-partner integrations / webhooks): developer app from Profile icon →
+  Connected apps → Create app, scope "Full access to my BILL org(s)"
+  (payments + funding accounts; requires MFA) or "Accounting data access";
+  client ID + secret shown once; ≤ 5 apps per org; secrets expire after 2
+  years; deactivation permanent and revokes tokens; requires the admin role
+  in a BILL product and "OAuth client credentials must be enabled for your
+  organization"; the token inherits the creator's exact permissions.
+- Token endpoint: production `https://auth.bill.com/authx/token`, sandbox
+  `https://auth.stage.bill.com/authx/token`; `POST`
+  `application/x-www-form-urlencoded`
+  `grant_type=client_credentials&client_id=…&client_secret=…` → 200
+  `{access_token, expires_in: 3600, token_type: "Bearer"}`. Credentials do
+  not work across environments. Optional query `x_acting_on_ent_org`
+  (Accountant Console only — not used).
+- API calls: `Authorization: Bearer <access_token>` on
+  `https://gateway.prod.bill.com/connect/v3/...` (sandbox
+  `gateway.stage.bill.com`); no `devKey` / `sessionId` headers.
 - Errors: 4XX / 5XX bodies are a JSON **array** of `BdcError`
   `{timestamp, code, severity, category, message, params?, detail?, help?}`.
-  Bad credentials: `BDC_1101` ("User name and/or password do not match"),
-  `BDC_1102` ("Developer key is invalid"); `BDC_1109` session invalid;
   `BDC_1361` untrusted session; `BDC_1144` hourly cap; `BDC_1322`
-  concurrency cap. **The HTTP status of `BDC_1101` / `BDC_1102` is not
-  documented** — `badCredentials` therefore matches on code only.
+  concurrency cap. (`BDC_1101` / `BDC_1102` / `BDC_1109` are legacy-login
+  codes; the CLI still maps them to "reconnect" in case BILL emits them.)
 - Lists: `max`, `page`, `filters`, `sort` query; `{results[], nextPage,
   prevPage}` (bills and received payments also return `count` / totals).
   Operators: `eq ne gt gte lt lte in nin sw fz` (the originally assumed
@@ -301,20 +330,26 @@ Still unverified (not reachable without a BILL account):
 - Exact field names inside list rows beyond the schema (the endpoint
   descriptions quote the OpenAPI property names; filterable / sortable
   field sets per resource are on developer.bill.com → "Filterable fields").
-- Whether a 401 (vs 400) accompanies `BDC_1109`, so the proxy's
-  "re-login once on 401" path fires; if BILL answers 400, the cached
-  session simply expires at the 25-minute refresh.
-- The `organizationId` format regex (`^008…`) in the recipe follows the
-  "begins with 008" guide text; loosen it if BILL issues other shapes.
-- Whether `GET /v3/login/session` is allowed for an untrusted session in
-  every org configuration (used by `whoami` / `org`).
+- Whether `GET /v3/login/session` accepts an OAuth **Bearer** token (it is
+  documented for `sessionId` logins). `whoami` keeps calling it; `org`
+  takes an explicit `organizationId` as the fallback. If it does not, switch
+  `whoami` to `org` and drop the endpoint from the manifest.
+- Whether `POST /v3/payments` succeeds under a "Full access" OAuth app
+  (BILL says that scope "requires MFA" to create; whether the resulting
+  token counts as MFA-trusted or still answers `BDC_1361` is unknown).
+- The exact HTTP status and body of a token-endpoint failure (expired
+  secret, deactivated app, wrong environment) — assumed 400/401 with an
+  OAuth `error` body; the proxy treats any non-2xx as a failed exchange.
+- The `clientId` / `clientSecret` `format` regexes in the recipe are
+  permissive guesses (≥ 8 URL-safe characters); loosen if BILL issues other
+  shapes.
+- Whether the token request counts against the 20,000 calls / hour cap.
 
 ## Hosts
 
-`gateway.prod.bill.com` and `gateway.stage.bill.com`
-(`requires.apis: ["gateway.prod.bill.com", "gateway.stage.bill.com"]`).
-The OAuth token hosts `auth.bill.com` / `auth.stage.bill.com` are not
-routed (login method not used).
+`gateway.prod.bill.com`, `gateway.stage.bill.com` (API) and
+`auth.bill.com`, `auth.stage.bill.com` (token endpoints reached by the
+proxy's exchange) — `requires.apis` lists all four.
 
 ## Layout
 
@@ -323,15 +358,15 @@ The root of this repository is laid out exactly like an in-tree
 (see `apps/README.md` there for the contract):
 
 ```
-app-manifest.json                          # app metadata + API_KEY (login pair) authentication method + dataSources
+app-manifest.json                          # app metadata + API_KEY (client secret) authentication method + dataSources
 skills/billcom/
 ├── SKILL.md                               # agent instructions (YAML frontmatter)
 ├── marvinos-manifest.json                 # setup.secrets + routes[] (2 hosts × 44 endpoints) + requiredConnections
 └── billcom.js                             # the CLI
 connections/billcom/
-└── marvinos-connection.json               # connection recipe (basic method: login + devKey, guidance)
+└── marvinos-connection.json               # connection recipe (api_key method: clientId + clientSecret + environment, guidance)
 sources/billcom/
-└── marvinos-source.json                   # declared data source (loginExchange auth — core change pending)
+└── marvinos-source.json                   # declared data source (oauth2_client_credentials — same-host rule pending)
 ```
 
 Everything else (`scripts/`, `tests/`, `.github/`, `package.json`, this
@@ -374,7 +409,7 @@ node scripts/build-apps-aggregate.js        # or whatever the current aggregate 
 Standalone checks (no core checkout needed):
 
 ```bash
-npm run validate     # node scripts/validate.js — manifest + cross-file consistency (+ loginExchange extension)
+npm run validate     # node scripts/validate.js — manifest + cross-file consistency (1 labelled warning: core same-host rule)
 npm test             # node --test — arg parsing, pagination walk (stubbed), retry policy, failure classification, write gating, CLI dry runs
 node skills/billcom/billcom.js --help
 ```

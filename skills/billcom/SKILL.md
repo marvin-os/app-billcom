@@ -1,8 +1,8 @@
 ---
 name: billcom
-description: "BILL (Bill.com) v3 API — an organization's accounts payable and receivable: vendors, bills (with approvals), AP payments, vendor credits, recurring bills; customers, invoices, received payments, credit memos; chart of accounts and classifications, bill documents, funding bank accounts, users. Use when the user asks what we owe, what is due / unpaid / awaiting approval, what a vendor or customer was paid, wants a vendor / bill / invoice created or updated, a bill approved, or a document attached to a bill. Writes are confirm-first; creating payments needs an MFA-trusted session a person must provide. Auth is injected by the proxy (login exchange) — no credential handling needed."
+description: "BILL (Bill.com) v3 API — an organization's accounts payable and receivable: vendors, bills (with approvals), AP payments, vendor credits, recurring bills; customers, invoices, received payments, credit memos; chart of accounts and classifications, bill documents, funding bank accounts, users. Use when the user asks what we owe, what is due / unpaid / awaiting approval, what a vendor or customer was paid, wants a vendor / bill / invoice created or updated, a bill approved, or a document attached to a bill. Writes are confirm-first; creating payments needs an MFA-trusted session a person must provide. Auth is injected by the proxy (OAuth2 client credentials) — no credential handling needed."
 user-invocable: true
-homepage: https://developer.bill.com/reference/login
+homepage: https://developer.bill.com/docs/oauth-client-credentials
 metadata:
   {
     "openclaw":
@@ -16,50 +16,60 @@ metadata:
 
 > **MarvinOS:** This skill runs inside the MarvinOS sandbox. Auth is injected
 > on the wire by the `mbx-proxy` sidecar from the org's (or the user's own)
-> Bill.com connection: the vaulted API user login (`billcom-username`,
-> `billcom-password`), `billcom-organization-id` and `billcom-dev-key`.
-> `billcom.js` sends `sessionId: proxy-internal` and `devKey: proxy-internal`
-> — non-secret sentinels — and the proxy performs the login exchange itself
-> (`POST /connect/v3/login` → `sessionId`, cached 30 minutes), swaps in the
-> real session and the real developer key on outbound HTTPS to
-> `gateway.prod.bill.com` / `gateway.stage.bill.com`, and re-logs in when the
-> session expires or BILL answers 401. The password, the devKey and the
-> session never reach the sandbox, by design.
+> Bill.com connection: the vaulted BILL developer-app credentials
+> (`billcom-client-id`, `billcom-client-secret`). `billcom.js` sends
+> `Authorization: Bearer proxy-internal` — a non-secret sentinel — and the
+> proxy mints the access token itself (OAuth2 client credentials:
+> `POST https://auth.bill.com/authx/token`, sandbox `auth.stage.bill.com`,
+> 1-hour token, refreshed before expiry), swaps in the real Bearer token on
+> outbound HTTPS to `gateway.prod.bill.com` / `gateway.stage.bill.com`, and
+> re-mints once when BILL answers 401. There are **no** `devKey` /
+> `sessionId` headers (that is BILL's deprecated legacy login). The client
+> secret and the token never reach the sandbox, by design.
 >
 > Consequences you MUST internalise:
 >
-> - NEVER ask the user to paste a password, developer key, organization ID or
->   session into chat, and never put one in a header, env var or file
->   yourself — just run the commands below. **Do NOT call `/v3/login` or
->   `/v3/logout` yourself** and do not try to read, decode or cache a session.
+> - NEVER ask the user to paste a client ID, client secret or token into chat,
+>   and never put one in a header, env var or file yourself — just run the
+>   commands below. **Do NOT call `/authx/token`, `/v3/login` or
+>   `/v3/logout` yourself** and do not try to read, decode or cache a token.
 > - If there is no connection the proxy fails the request with HTTP **407**
 >   whose JSON body has `errorCode: "missing_secret"` and a `remedy` carrying
 >   the Connect link — that is the only real evidence of a missing connection.
->   The values live in BILL → Settings → Integrations → Manage Developer Keys
->   (developer key + organization ID at the bottom of the page) and the API
->   user's own login; an **org admin** enters them on the **Bill.com App page**
->   in MarvinOS (Connect). `billcom.js` prints the `X-MarvinOS-Proxy-Hint`
->   header as `proxyHint`.
+>   The values come from a BILL developer app (BILL web app → Profile icon →
+>   Connected apps → Create app; admin role required; scope "Full access to
+>   my BILL org(s)" or "Accounting data access"; the secret is shown once);
+>   an **org admin** enters them on the **Bill.com App page** in MarvinOS
+>   (Connect). `billcom.js` prints the `X-MarvinOS-Proxy-Hint` header as
+>   `proxyHint`.
 > - Production (`gateway.prod.bill.com`, real money) and sandbox
 >   (`gateway.stage.bill.com`, simulated) are separate organizations with
->   separate users and keys. The connection's label / API host says which one
->   was connected; the CLI defaults to production — pass
+>   separate apps; credentials do not work across environments. The
+>   connection's label / Environment field says which one was connected; the
+>   CLI defaults to production — pass
 >   `--base-url https://gateway.stage.bill.com` (or `BILLCOM_BASE_URL`) for a
 >   sandbox connection. If results look empty or unexpected, ask which one.
 > - BILL errors are a **JSON array** of `{timestamp, code BDC_xxxx, severity,
->   category, message}` with a real HTTP status. **401 / 407 / BDC_1109**
->   (session invalid) → exit 4 → reconnect on the App page (the proxy already
->   retried the login once). **BDC_1101 / BDC_1102** = wrong password /
->   developer key (or the other environment) → exit 4, the admin must update
->   the connection. **BDC_1361** = untrusted session: the operation (creating
->   payments, enabling auto-pay, adding bank accounts) needs MFA, which an API
->   login cannot do — a person finishes it in BILL. **BDC_1144** = 20,000
->   calls / hour cap (wait for the next hour, exit 6); **BDC_1322** = 3
->   concurrent requests per organization — the CLI retries with backoff; never
->   run several `billcom.js` calls in parallel. **429 / 5xx** are retried
->   automatically (bounded, honouring `Retry-After`); exit 6 means it gave up —
->   wait, don't loop.
-> - To find out whether it works: **just run `whoami`.**
+>   category, message}` with a real HTTP status. **401 / 407** → exit 4 →
+>   reconnect / update on the App page (the proxy already re-minted the token
+>   once; a persistent 401 means the client secret expired — BILL secrets
+>   last 2 years — the app was deactivated in BILL, which is permanent, or the
+>   credentials belong to the other environment). **403** on payments or
+>   funding accounts = the app was created with the "Accounting data access"
+>   scope — a new "Full access" app is needed, not a retry. **BDC_1361** =
+>   untrusted session: the operation (creating payments, enabling auto-pay,
+>   adding bank accounts) needs MFA, which a client-credentials token does not
+>   carry — a person finishes it in BILL. **BDC_1144** = 20,000 calls / hour
+>   cap (wait for the next hour, exit 6); **BDC_1322** = 3 concurrent requests
+>   per organization — the CLI retries with backoff; never run several
+>   `billcom.js` calls in parallel. **429 / 5xx** are retried automatically
+>   (bounded, honouring `Retry-After`); exit 6 means it gave up — wait, don't
+>   loop.
+> - To find out whether it works: **run `whoami`** (`GET /login/session`).
+>   It is documented for the legacy login and **unverified with a Bearer
+>   token** — if it fails while `vendors list --max 1` works, use
+>   `org <organizationId>` (id begins with 008) and treat the connection as
+>   healthy.
 
 # billcom
 
@@ -189,14 +199,15 @@ unavailable after retries.
    number of line items needs `PUT` (not routed — tell the user).
 3. **`bills approve`** acts as the connected API user and makes the bill
    payable. Confirm the ids (and `--deny` + `--comment` when denying).
-4. **`payments create` moves money** and needs an MFA-trusted session; the
-   vaulted login is not trusted, so BILL normally answers `BDC_1361`. Never
-   work around it; report that a person must pay in BILL.
+4. **`payments create` moves money** and needs a "Full access" app AND an
+   MFA-trusted session; a client-credentials token is not MFA-trusted, so
+   BILL normally answers 403 or `BDC_1361`. Never work around it; report
+   that a person must pay in BILL.
 5. **Archive is reversible** (restore is in BILL) but hides the record from
    lists — confirm, and never archive to "clean up" on your own initiative.
 6. **Production is live money.** When a sandbox connection exists too,
    rehearse writes there first (`--base-url https://gateway.stage.bill.com`).
-7. **Rate limits:** 20,000 calls / hour per developer key, 3 concurrent
+7. **Rate limits:** 20,000 calls / hour per app, 3 concurrent
    requests per organization. The CLI retries 429 / 5xx / BDC_1322 with
    bounded backoff; on exit 6, wait rather than loop. Never parallelise.
 
@@ -206,9 +217,12 @@ The Bill.com app is also declared as a **read-only data source**
 (`sources/billcom/marvinos-source.json`): vendors, bills, invoices,
 customers, payments, received payments, vendor credits, credit memos, chart
 of accounts and bill documents → `t_<org>_billcom`, one snapshot per run.
-**It needs a core change first** — the declared-source engine has no
-login-exchange auth scheme yet, so until that lands the Data page cannot
-turn sync on for Bill.com; use this CLI (and `--all` walks) instead. Once
+**It needs one core rule relaxed first** — the declared-source engine has
+`oauth2_client_credentials`, but requires the token URL to be on the API
+host, and BILL mints tokens at `auth.bill.com` while the API is
+`gateway.prod.bill.com` (README → "Data sync — one core rule to relax"); until
+that lands the Data page cannot turn sync on for Bill.com; use this CLI
+(and `--all` walks) instead. Once
 sync is on, prefer the warehouse tables for history, joins and "last 90
 days" questions and this CLI for *now* and for writes.
 
@@ -220,8 +234,8 @@ days" questions and this CLI for *now* and for writes.
 - Money is a decimal number in the organization's base currency (not cents);
   dates are `YYYY-MM-DD`; `createdTime` / `updatedTime` are ISO-8601 UTC.
 - `documents list` returns a `downloadLink` per document; fetch it with the
-  same `sessionId: proxy-internal` header (through the proxy) to get bytes.
-- BILL now recommends OAuth client credentials over developer-key logins;
-  this skill uses the (still supported) login until the connection is
-  migrated — nothing changes for you either way.
+  same `Authorization: Bearer proxy-internal` header (through the proxy) to
+  get bytes.
+- This skill uses BILL's recommended OAuth client credentials; the legacy
+  developer-key / sessionId login is deprecated by BILL and not routed.
 - Output is JSON by default so it can be piped into further processing.

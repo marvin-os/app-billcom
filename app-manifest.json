@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "slug": "billcom",
   "name": "Bill.com",
-  "description": "BILL (Bill.com) AP/AR in Marvin — read vendors, bills, invoices, customers, payments, received payments, vendor credits, credit memos, chart of accounts and classifications, documents, funding accounts and users through the BILL v3 API; create / update / archive vendors and bills, create / update invoices, approve or deny bills, create payments and upload bill documents (all confirm-first). Also a read-only data source: vendors, bills, invoices, customers, payments, received payments, vendor credits, credit memos, chart of accounts and bill documents replicate into the warehouse.",
+  "description": "BILL (Bill.com) AP/AR in Marvin — read vendors, bills, invoices, customers, payments, received payments, vendor credits, credit memos, chart of accounts and classifications, documents, funding accounts and users through the BILL v3 API; create / update / archive vendors and bills, create / update invoices, approve or deny bills, create payments and upload bill documents (all confirm-first). Authenticates with BILL's recommended OAuth client credentials (a developer app's Client ID + Client Secret, exchanged by the platform). Also a read-only data source: vendors, bills, invoices, customers, payments, received payments, vendor credits, credit memos, chart of accounts and bill documents replicate into the warehouse.",
   "version": "0.1.0",
   "category": "INTEGRATION",
   "kind": "integration",
@@ -47,7 +47,8 @@
   "authenticationMethods": [
     {
       "type": "API_KEY",
-      "description": "One org-level credential set entered on the Bill.com App page: the login of a dedicated BILL API user (username = sign-in email, password), the BILL organization ID (begins with 008; Settings → Integrations → Manage Developer Keys, bottom of the page) and the AP & AR developer key (devKey, same page). All four are vaulted as a `basic` Connection and exchanged for a sessionId via POST /connect/v3/login by the platform (mbx-proxy for the skill's routes: `sessionId` + `devKey` headers injected on the wire). No static API key exists on the BILL side for this login method — the platform models a login pair as API_KEY exactly as the OnTop / RetailReady apps do, so there is no single secretName. The agent never sees the password, the devKey or the sessionId. BILL now recommends OAuth client credentials (POST https://auth.bill.com/authx/token) over devKey logins; see README."
+      "secretName": "billcom-client-secret",
+      "description": "BILL developer app Client ID + Client Secret (OAuth2 client credentials — BILL's recommended auth for AP/AR; the legacy devKey / sessionId login is deprecated). Create the app in the BILL web app → Profile icon → Connected apps → Create app (admin role in a BILL product required; scope \"Full access to my BILL org(s)\" for payments + funding accounts, or \"Accounting data access\"; the secret is shown once and expires after 2 years; up to 5 apps per org; deactivating an app is permanent). Vaulted as the `billcom` Connection (clientId + clientSecret + optional environment); the platform mints the 1-hour access token (POST https://auth.bill.com/authx/token, sandbox https://auth.stage.bill.com/authx/token, grant_type=client_credentials form body) and injects Authorization: Bearer on the wire — the agent never sees the secret or the token."
     }
   ]
 }

@@ -7,27 +7,29 @@
  *
  * Zero npm dependencies; uses Node's global `fetch` (Node 18+). Inside the
  * MarvinOS sandbox `NODE_USE_ENV_PROXY=1` + `HTTPS_PROXY` route every request
- * through the mbx-proxy sidecar, which performs the BILL login exchange
- * (POST /connect/v3/login from the vaulted username + password +
- * organizationId + devKey → sessionId) and swaps the `sessionId: proxy-internal`
- * and `devKey: proxy-internal` sentinels for the real values (both headers are
- * listed as placeholders on the route, so the proxy strips and re-injects
- * them). This script never sees or stores a credential or a session — do not
- * add login handling here.
+ * through the mbx-proxy sidecar, which mints the BILL access token (OAuth2
+ * client_credentials: the vaulted developer-app Client ID + Client Secret are
+ * POSTed to https://auth.bill.com/authx/token, sandbox auth.stage.bill.com;
+ * 1-hour token, refreshed before expiry) and swaps the
+ * `Authorization: Bearer proxy-internal` sentinel for the real token. There
+ * are no devKey / sessionId headers. This script never sees or stores a
+ * credential or a token — do not add token handling here.
  *
  * API facts this script leans on (https://developer.bill.com, OpenAPI
  * https://developer.bill.com/openapi/bill-v3-api.json):
  *   - JSON over HTTPS; errors are a JSON ARRAY of {timestamp, code BDC_xxxx,
  *     severity, category, message} with a real HTTP status;
- *   - rate limits per developer key: 20,000 calls / hour (BDC_1144), 3
- *     concurrent requests per organization (BDC_1322), 200 logins / hour —
- *     429 / 5xx / BDC_1322 are retried with a bounded backoff;
+ *   - rate limits: 20,000 calls / hour per app (BDC_1144), 3 concurrent
+ *     requests per organization (BDC_1322) — 429 / 5xx / BDC_1322 are retried
+ *     with a bounded backoff;
  *   - lists take max 1-100 (default 20), page (opaque nextPage token),
  *     filters=<field>:<op>:<value>[,…] and sort=<field>:asc|desc and answer
  *     {results[], nextPage, prevPage}; a missing nextPage ends the walk;
- *   - BDC_1109 = session invalid (the proxy re-logs in once), BDC_1361 =
- *     untrusted session (MFA-protected operation — payments, auto-pay, bank
- *     accounts — which an API login cannot perform);
+ *   - 401 = token rejected (expired secret, deactivated app, wrong
+ *     environment; the proxy re-mints once), BDC_1361 = untrusted session
+ *     (MFA-protected operation — payments, auto-pay, bank accounts); apps
+ *     created with the "Accounting data access" scope get 403 / a BDC error
+ *     on payment and funding-account endpoints;
  *   - money is a decimal number in the org's base currency; dates YYYY-MM-DD;
  *     times ISO-8601 UTC.
  *
@@ -62,8 +64,9 @@ Usage: node billcom.js <resource> <action> [args] [--flags]
 
 Session
   health                                     GET /health — is the API up (unauthenticated)
-  whoami                                     GET /login/session — organizationId, userId, mfaStatus of the session
-  org                                        GET /organizations/{organizationId} for the session's organization
+  whoami                                     GET /login/session — organizationId, userId, mfaStatus (documented for
+                                             sessionId logins; UNVERIFIED with a Bearer token — fall back to org <organizationId>)
+  org [organizationId]                       GET /organizations/{organizationId} (id from /login/session when omitted)
 
 AP (accounts payable)
   vendors list [list flags]                  List vendors (id begins with 009)
@@ -88,8 +91,8 @@ AP (accounts payable)
   payments get <paymentId>                   One payment
   payments create --body '{json}' | --file payment.json --allow-write
                                              WRITE: create a payment (amount, fundingAccount, processingOptions
-                                             required). Needs an MFA-trusted session — BILL usually answers
-                                             BDC_1361 for an API login; hand it to a person in that case.
+                                             required). Needs a "Full access" app AND an MFA-trusted session —
+                                             BILL usually answers 403 / BDC_1361; hand it to a person in that case.
   vendor-credits list [list flags]           List vendor credits
   vendor-credits get <vendorCreditId>        One vendor credit
   recurring-bills list [list flags]          Recurring bill templates
@@ -138,7 +141,7 @@ Conventions
 
 Exit codes
   0 ok · 1 API error (incl. 400 validation, 403, 404, BDC_1361 untrusted session) · 2 usage error · 3 network
-  error · 4 auth (401/407 or BDC_1109: connect the Bill.com login on the Bill.com App page) · 5 refused write
+  error · 4 auth (401/407: connect / update the Bill.com app credentials on the Bill.com App page) · 5 refused write
   (re-run with --allow-write only when the user explicitly asked) · 6 rate limited / BILL unavailable after
   ${RETRY.maxAttempts} attempts (429 / 5xx / BDC_1322 are retried automatically, honouring Retry-After; BDC_1144 is the
   hourly cap and is not retried)
@@ -325,17 +328,17 @@ function classifyFailure(result) {
   const status = result && result.status;
   const code = errorCode(result && result.body);
   if (status === 407 || status === 401 || code === "BDC_1109") {
-    return { code: 4, note: `${status}${code ? ` ${code}` : ""} — no Bill.com login is connected, or BILL rejected it (the proxy re-logs in once on an invalid session). Ask an org admin to connect / update the login on the Bill.com App page in MarvinOS (API user email + password, organization ID, developer key). Never ask for these in chat.` };
+    return { code: 4, note: `${status}${code ? ` ${code}` : ""} — no Bill.com connection, or BILL rejected the access token (the proxy re-mints it once; a persistent 401 means the client secret expired — BILL secrets last 2 years — the app was deactivated in BILL, or the credentials belong to the other environment: sandbox vs production). Ask an org admin to connect / update the developer app's Client ID + Client Secret on the Bill.com App page in MarvinOS. Never ask for these in chat.` };
   }
   if (code === "BDC_1101" || code === "BDC_1102") {
-    return { code: 4, note: `${code} — ${code === "BDC_1101" ? "username / password do not match" : "developer key is invalid"} (or they belong to the other environment: sandbox vs production). The org admin must update the connection on the Bill.com App page.` };
+    return { code: 4, note: `${code} — BILL rejected the credential (${code === "BDC_1101" ? "user name / password" : "developer key"} — a legacy login error; this app uses OAuth client credentials, so the connection is misconfigured). The org admin must update the connection on the Bill.com App page.` };
   }
   if (status === 429 || (code && RATE_LIMIT_CODES.has(code))) {
-    return { code: 6, note: `${status}${code ? ` ${code}` : ""} — ${code === "BDC_1144" ? "hourly cap reached (20,000 calls per developer key per hour); wait for the next hour" : "still rate limited after retries (3 concurrent requests per organization); wait before retrying"}. Do not loop.` };
+    return { code: 6, note: `${status}${code ? ` ${code}` : ""} — ${code === "BDC_1144" ? "hourly cap reached (20,000 calls per app per hour); wait for the next hour" : "still rate limited after retries (3 concurrent requests per organization); wait before retrying"}. Do not loop.` };
   }
   if (status >= 500) return { code: 6, note: `${status} — BILL is unavailable after ${RETRY.maxAttempts} attempts. Check \`health\`, then retry later.` };
-  if (code === "BDC_1361") return { code: 1, note: "BDC_1361 untrusted session — this operation (creating payments, enabling auto-pay, adding bank accounts) needs an MFA-trusted session, which the vaulted API login cannot establish. A person must do it in the BILL web app." };
-  if (status === 403) return { code: 1, note: `403 ${code || "forbidden"} — the API user lacks the BILL permission for this call. An admin grants it in BILL → Settings → Users.` };
+  if (code === "BDC_1361") return { code: 1, note: "BDC_1361 untrusted session — this operation (creating payments, enabling auto-pay, adding bank accounts) needs an MFA-trusted session, which a client-credentials token does not carry. A person must do it in the BILL web app." };
+  if (status === 403) return { code: 1, note: `403 ${code || "forbidden"} — the connected app may not do this: either it was created with the \"Accounting data access\" scope (no payment creation / funding-account updates — a new app with \"Full access to my BILL org(s)\" is needed) or the user who created it lacks the BILL permission (an admin grants it in BILL → Settings → Users).` };
   if (status === 404) return { code: 1, note: `404 ${code || "not found"} — no such id in the connected organization (sandbox and production share no data; BDC_1121 = unsupported path).` };
   if (status === 400) return { code: 1, note: `400 ${code || "bad request"} — BILL rejected the request body or query; read message/params in the error array.` };
   return { code: 1 };
@@ -347,8 +350,7 @@ function classifyFailure(result) {
 
 function baseHeaders() {
   return {
-    sessionId: SENTINEL,
-    devKey: SENTINEL,
+    Authorization: `Bearer ${SENTINEL}`,
     Accept: "application/json",
     "User-Agent": `${pkg.name}/${pkg.version}`,
   };
@@ -569,14 +571,20 @@ async function cmdHealth(pos, flags) {
   print(await call("GET", "/health"), flags);
 }
 
+// GET /login/session is documented for sessionId logins; whether it answers for
+// an OAuth Bearer token is UNVERIFIED (README). Keep it, but tell the agent to
+// fall back to `org <organizationId>` when it fails while other reads work.
 async function cmdWhoami(pos, flags) {
   print(await call("GET", "/login/session"), flags);
 }
 
 async function cmdOrg(pos, flags) {
-  const session = await call("GET", "/login/session");
-  const id = session && session.organizationId;
-  if (!id) fail("GET /login/session returned no organizationId", 1);
+  let id = pos[1];
+  if (!id) {
+    const session = await call("GET", "/login/session");
+    id = session && session.organizationId;
+    if (!id) fail("GET /login/session returned no organizationId — pass the organization id (begins with 008) explicitly: org <organizationId>", 1);
+  }
   print(await call("GET", `/organizations/${enc(id)}`), flags);
 }
 
@@ -597,7 +605,7 @@ async function cmdBillsApprove(pos, flags) {
 async function cmdPaymentsCreate(pos, flags) {
   const body = requireKeys(bodyFromFlags(flags, "payments create"), ["amount", "fundingAccount", "processingOptions"], "payments create");
   requireWrite(flags, "payments create");
-  note("warning: creating a payment needs an MFA-trusted BILL session; the vaulted API login is not MFA-trusted, so BILL may answer BDC_1361 — a person then has to pay in the BILL web app");
+  note("warning: creating a payment needs a \"Full access\" BILL app AND an MFA-trusted session; a client-credentials token is not MFA-trusted, so BILL may answer 403 or BDC_1361 — a person then has to pay in the BILL web app");
   if (flags["dry-run"]) return dryRun("POST", "/payments", body, flags);
   print(await call("POST", "/payments", { body }), flags);
 }

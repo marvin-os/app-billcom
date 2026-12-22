@@ -5,8 +5,9 @@
 // contract it encodes (endpoints, envelopes, keys, paging) against the BILL
 // v3 OpenAPI document (https://developer.bill.com/openapi/bill-v3-api.json)
 // so an edit cannot silently change what lands in the warehouse — and pin
-// the fact that its auth scheme is a PROPOSED extension core does not accept
-// yet (README → "Data sync — core change required").
+// the auth contract: core's oauth2_client_credentials scheme (PR #6888) with
+// BILL's real token endpoint, which core's same-host rule still rejects
+// (README → "Data sync — one core rule to relax").
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -32,47 +33,75 @@ test("declaration identity matches the app slug and the connection recipe; produ
   assert.equal(decl.baseUrl, "https://gateway.prod.bill.com/connect/v3");
 });
 
-test("auth: PROPOSED loginExchange scheme — the proxy rule transcribed, flagged as not-in-core by _note", () => {
-  assert.equal(decl.auth.scheme, "loginExchange");
-  assert.match(decl._note, /NOT yet in core/);
-  assert.match(decl._note, /source-declaration-schema\.js/);
-  assert.equal(decl.auth.loginPath, "/login");
-  assert.equal(decl.auth.method, "POST");
-  assert.deepEqual(decl.auth.bodyTemplate, { username: "fields.username", password: "fields.password", organizationId: "fields.organizationId", devKey: "fields.devKey" });
-  assert.deepEqual(decl.auth.successStatus, [200]);
-  assert.equal(decl.auth.tokenPath, "sessionId");
-  assert.equal(decl.auth.header, "sessionId");
-  assert.equal(decl.auth.template, "{{secret}}");
-  assert.equal(decl.auth.defaultTtlSeconds, 1800);
-  assert.equal(decl.auth.refreshSkewSeconds, 300);
-  assert.deepEqual(decl.auth.badCredentials, { codePath: "0.code", codes: ["BDC_1101", "BDC_1102"] });
-  assert.deepEqual(decl.auth.additionalHeaders, [{ name: "devKey", value: "fields.devKey" }]);
+test("auth: core oauth2_client_credentials scheme with BILL's real production token endpoint; no _note or other extension key", () => {
+  assert.deepEqual(Object.keys(decl).sort(), ["auth", "baseUrl", "connectionProviderKey", "defaults", "limits", "resources", "source", "version"], "closed top-level vocabulary (core rejects _note)");
+  assert.deepEqual(decl.auth, {
+    scheme: "oauth2_client_credentials",
+    tokenUrl: "https://auth.bill.com/authx/token",
+    clientId: "fields.clientId",
+    clientSecret: "fields.clientSecret",
+  });
   // every referenced field exists on the recipe with the right sensitivity
-  for (const [name, sensitive] of [["username", false], ["password", true], ["organizationId", false], ["devKey", true]]) {
+  for (const [name, sensitive] of [["clientId", false], ["clientSecret", true]]) {
     const f = recipeField(name);
     assert.ok(f && f.required === true, `${name} is a required recipe field`);
     assert.equal(f.sensitive, sensitive, `${name} sensitivity`);
   }
+  assert.equal(recipeField("devKey"), undefined, "no legacy devKey field");
+  assert.equal(recipeField("password"), undefined, "no legacy password field");
 });
 
-test("auth: the declaration mirrors the skill's proxy loginExchange rule field-for-field", () => {
-  const lx = skill.routes[0].auth.loginExchange;
-  assert.equal(skill.routes[0].auth.type, "loginExchange");
-  assert.equal(skill.routes[0].auth.headerName, decl.auth.header);
-  assert.equal(skill.routes[0].auth.template, decl.auth.template);
-  assert.equal(lx.loginPath, "/connect/v3" + decl.auth.loginPath);
-  assert.deepEqual(Object.keys(lx.bodyTemplate), Object.keys(decl.auth.bodyTemplate));
-  assert.deepEqual(Object.keys(lx.fields), Object.keys(decl.auth.bodyTemplate));
-  assert.equal(lx.tokenPath, decl.auth.tokenPath);
-  assert.equal(lx.expiresInPath, undefined, "BILL's login response carries no expiry");
-  assert.equal(lx.defaultTtlSeconds, decl.auth.defaultTtlSeconds);
-  assert.equal(lx.refreshSkewSeconds, decl.auth.refreshSkewSeconds);
-  assert.deepEqual(lx.badCredentials, decl.auth.badCredentials);
-  assert.deepEqual(skill.routes[0].auth.additionalHeaders, [{ headerName: "devKey", secretName: "billcom-dev-key", connectionField: "devKey", template: "{{secret}}" }]);
-  const { description: _p, ...prodAuth } = skill.routes[0].auth;
-  const { description: _s, ...sandboxAuth } = skill.routes[1].auth;
-  assert.deepEqual(sandboxAuth, prodAuth, "sandbox group uses the identical auth block (prose aside)");
-  assert.equal(skill.routes[1].baseUrl, "https://gateway.stage.bill.com");
+test("auth: THE ONE KNOWN GAP — token host (auth.bill.com) ≠ API host (gateway.prod.bill.com); core's same-host rule rejects it until relaxed", () => {
+  const tokenHost = new URL(decl.auth.tokenUrl).host;
+  const apiHost = new URL(decl.baseUrl).host;
+  assert.equal(tokenHost, "auth.bill.com");
+  assert.equal(apiHost, "gateway.prod.bill.com");
+  assert.notEqual(tokenHost, apiHost, "BILL mints tokens on a separate host — this is what source-declaration-schema.js validateTokenUrl refuses today");
+  // Both hosts are literal (no placeholder) — the shape the proposed relaxation admits.
+  assert.doesNotMatch(decl.auth.tokenUrl, /[{}?#\s]/);
+  assert.doesNotMatch(decl.baseUrl, /[{}]/);
+  // README documents the gap and the proposed relaxation.
+  const readme = require("fs").readFileSync(path.join(ROOT, "README.md"), "utf8");
+  assert.match(readme, /Data sync — one core rule to relax/);
+  assert.match(readme, /validateTokenUrl/);
+  assert.match(readme, /_token_endpoint/);
+});
+
+test("auth: the declaration mirrors the skill's proxy client_credentials exchange (production group) and the recipe's tokenExchange", () => {
+  const prod = skill.routes.find((r) => r.environment === "production");
+  const sandbox = skill.routes.find((r) => r.environment === "sandbox");
+  assert.ok(prod && sandbox, "one route group per environment");
+  for (const r of [prod, sandbox]) {
+    assert.equal(r.auth.type, "loginExchange");
+    assert.equal(r.auth.headerName, "Authorization");
+    assert.equal(r.auth.template, "Bearer {{secret}}");
+    assert.equal(r.auth.additionalHeaders, undefined, "no devKey side header");
+    assert.equal(r.auth.loginExchange.grant, "client_credentials");
+    assert.deepEqual(r.auth.loginExchange.fields, { clientId: "billcom-client-id", clientSecret: "billcom-client-secret" });
+    assert.equal(r.auth.loginExchange.bodyTemplate, undefined, "the proxy builds the RFC 6749 form body itself");
+    assert.equal(r.auth.loginExchange.tokenPath, undefined, "access_token is the OAuth-grant default");
+    assert.equal(r.auth.loginExchange.expiresInPath, undefined, "expires_in is the OAuth-grant default");
+    assert.equal(r.auth.loginExchange.bodyFormat, undefined, "form is the OAuth-grant default");
+    assert.equal(r.auth.loginExchange.clientAuth, undefined, "body (client_id/client_secret in the form) is the default");
+    assert.equal(r.auth.loginExchange.refreshSkewSeconds, 300);
+    assert.equal(r.endpoints.length, 44);
+  }
+  assert.equal(prod.baseUrl, "https://gateway.prod.bill.com");
+  assert.equal(prod.auth.loginExchange.tokenUrl, decl.auth.tokenUrl);
+  assert.equal(sandbox.baseUrl, "https://gateway.stage.bill.com");
+  assert.equal(sandbox.auth.loginExchange.tokenUrl, "https://auth.stage.bill.com/authx/token");
+  const { description: _p, ...prodAuth } = prod.auth;
+  const { description: _s, ...sandboxAuth } = sandbox.auth;
+  assert.deepEqual({ ...sandboxAuth, loginExchange: { ...sandboxAuth.loginExchange, tokenUrl: null } }, { ...prodAuth, loginExchange: { ...prodAuth.loginExchange, tokenUrl: null } }, "auth blocks differ only in tokenUrl");
+  assert.deepEqual(skill.requires.apis.slice().sort(), ["auth.bill.com", "auth.stage.bill.com", "gateway.prod.bill.com", "gateway.stage.bill.com"]);
+  assert.deepEqual(skill.setup.secrets.map((s) => s.name), ["billcom-client-id", "billcom-client-secret"]);
+  const method = recipe.methods[0];
+  assert.equal(method.authType, "api_key");
+  assert.deepEqual(method.tokenExchange.grant, "client_credentials");
+  assert.equal(method.tokenExchange.tokenUrl, decl.auth.tokenUrl);
+  assert.equal(recipeField("environment").sensitive, false);
+  assert.equal(recipeField("environment").required, false);
+  assert.equal(app.authenticationMethods[0].secretName, "billcom-client-secret");
 });
 
 test("defaults: BILL list paging — page token from nextPage, max 100 (the documented maximum)", () => {

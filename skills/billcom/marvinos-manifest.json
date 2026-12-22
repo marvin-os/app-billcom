@@ -1,7 +1,7 @@
 {
   "name": "billcom",
   "version": "0.1.0",
-  "description": "BILL (Bill.com) v3 API for an organization's AP and AR: health / whoami / organization; vendors (list, get, create, update, archive); bills (list, get, create, update, archive, pending approvals, approve / deny); invoices (list, get, create, update); customers; AP payments (list, get, create — MFA-trusted session required); received AR payments; vendor credits; credit memos; chart of accounts and classifications (items, departments, locations, jobs, accounting classes, employees); bill documents (list, get, upload); funding bank accounts; users; recurring bills. Production and sandbox gateways. Auth: the vaulted login (username, password, organizationId, devKey) is exchanged by mbx-proxy for a sessionId and injected as the sessionId + devKey headers; the agent never sees credentials. Writes are confirm-first.",
+  "description": "BILL (Bill.com) v3 API for an organization's AP and AR: health / whoami / organization; vendors (list, get, create, update, archive); bills (list, get, create, update, archive, pending approvals, approve / deny); invoices (list, get, create, update); customers; AP payments (list, get, create — MFA-trusted session required); received AR payments; vendor credits; credit memos; chart of accounts and classifications (items, departments, locations, jobs, accounting classes, employees); bill documents (list, get, upload); funding bank accounts; users; recurring bills. Production and sandbox gateways. Auth: the vaulted BILL developer-app Client ID + Client Secret are exchanged by mbx-proxy for a 1-hour access token (OAuth2 client_credentials at auth.bill.com / auth.stage.bill.com) and injected as Authorization: Bearer; the agent never sees the secret or the token. Writes are confirm-first.",
   "author": {
     "type": "global",
     "id": "marvinos",
@@ -11,7 +11,9 @@
   "requires": {
     "apis": [
       "gateway.prod.bill.com",
-      "gateway.stage.bill.com"
+      "gateway.stage.bill.com",
+      "auth.bill.com",
+      "auth.stage.bill.com"
     ],
     "bins": [
       "node"
@@ -21,26 +23,14 @@
   "setup": {
     "secrets": [
       {
-        "name": "billcom-username",
-        "description": "BILL API user sign-in email (the `username` field of the org's Bill.com Connection, saved on the Bill.com App page). Non-sensitive on its own; mbx-proxy sends it only to POST /connect/v3/login as `username` when exchanging the login for a sessionId. Never injected on API calls; the agent never needs it.",
+        "name": "billcom-client-id",
+        "description": "BILL developer app Client ID (the `clientId` field of the org's Bill.com Connection, saved on the Bill.com App page; BILL → Profile icon → Connected apps). Non-sensitive on its own; mbx-proxy sends it only as `client_id` in the form body of POST https://auth.bill.com/authx/token (sandbox: auth.stage.bill.com) when minting the access token. Never injected on API calls; the agent never needs it.",
         "required": true,
         "openclawDummyValue": "proxy-internal"
       },
       {
-        "name": "billcom-password",
-        "description": "BILL API user password (the `password` field of the Connection). mbx-proxy sends it only to POST /connect/v3/login (JSON {username, password, organizationId, devKey} → 200 with sessionId) and caches the resulting sessionId per credential for 30 minutes (refreshed 5 minutes before that; BILL idles sessions out after 35 minutes); re-logs in once on an upstream 401. The password and the sessionId never reach the agent.",
-        "required": true,
-        "openclawDummyValue": "proxy-internal"
-      },
-      {
-        "name": "billcom-organization-id",
-        "description": "BILL organization ID (the `organizationId` field of the Connection; begins with 008; BILL → Settings → Integrations → Manage Developer Keys, bottom of the page). Non-sensitive; sent only in the login body so the session is opened in the right organization.",
-        "required": true,
-        "openclawDummyValue": "proxy-internal"
-      },
-      {
-        "name": "billcom-dev-key",
-        "description": "BILL AP & AR developer key (the `devKey` field of the Connection; BILL → Settings → Integrations → Manage Developer Keys). Sent in the login body AND injected by mbx-proxy as the `devKey` header on every outbound call to gateway.prod.bill.com / gateway.stage.bill.com (auth.additionalHeaders). The CLI sends devKey: proxy-internal and never sees the raw value. Rate limits are per developer key.",
+        "name": "billcom-client-secret",
+        "description": "BILL developer app Client Secret (the `clientSecret` field of the Connection; shown once at app creation, expires after 2 years). mbx-proxy sends it only as `client_secret` in the form body of POST /authx/token (grant_type=client_credentials → 200 {access_token, expires_in 3600, token_type Bearer}) and caches the resulting access_token per credential until 5 minutes before expiry; re-exchanges once on an upstream 401. The secret and the token never reach the agent — the CLI sends `Authorization: Bearer proxy-internal`.",
         "required": true,
         "openclawDummyValue": "proxy-internal"
       }
@@ -50,55 +40,27 @@
   "routes": [
     {
       "group": "BILL v3 API (production)",
-      "description": "BILL (Bill.com) v3 API on the production gateway https://gateway.prod.bill.com — JSON over HTTPS for an organization's accounts payable (vendors, bills, approvals, payments, vendor credits) and accounts receivable (customers, invoices, received payments, credit memos), plus chart of accounts / classifications, documents, funding accounts and users. baseUrl is host-only so the proxy route matches at CONNECT time; every path carries /connect/v3. Auth: mbx-proxy performs the login exchange (POST /connect/v3/login from the vaulted username + password + organizationId + devKey → sessionId, cached 30 min) and injects the `sessionId` header, plus the vaulted devKey as the `devKey` header — send `sessionId: proxy-internal` and `devKey: proxy-internal`. Errors are a JSON ARRAY of {timestamp, code BDC_xxxx, severity, category, message} with a real HTTP status. Rate limits per developer key: 20,000 calls / hour (BDC_1144), 200 logins / hour, 3 concurrent requests per organization (BDC_1322) — retry with backoff; never parallelise. Lists: max 1-100 (default 20), page = nextPage token, filters=<field>:<op>:<value>, sort=<field>:asc|desc; responses {results[], nextPage, prevPage}. Money is a decimal number in the organization's base currency; times are ISO-8601 UTC; dates YYYY-MM-DD. Production: real money and real vendors — every write here is live. billcom.js commands: `health`, `whoami`, `org`, `vendors list|get|create|update|archive`, `bills list|get|create|update|archive|approve|pending-approvals`, `invoices list|get|create|update`, `customers list|get`, `payments list|get|create`, `received-payments list|get`, `vendor-credits list|get`, `credit-memos list|get`, `accounts list`, `classifications <kind> list`, `documents list|get|upload`, `funding-accounts list`, `users list`, `recurring-bills list`.",
+      "description": "BILL (Bill.com) v3 API on the production gateway https://gateway.prod.bill.com — JSON over HTTPS for an organization's accounts payable (vendors, bills, approvals, payments, vendor credits) and accounts receivable (customers, invoices, received payments, credit memos), plus chart of accounts / classifications, documents, funding accounts and users. baseUrl is host-only so the proxy route matches at CONNECT time; every path carries /connect/v3. Auth: mbx-proxy mints the access token from the vaulted Client ID + Client Secret (OAuth2 client_credentials at https://auth.bill.com/authx/token, 1-hour token) and injects `Authorization: Bearer <token>` — send `Authorization: Bearer proxy-internal`; there are no devKey / sessionId headers. Errors are a JSON ARRAY of {timestamp, code BDC_xxxx, severity, category, message} with a real HTTP status. Rate limits: 20,000 calls / hour per app (BDC_1144), 3 concurrent requests per organization (BDC_1322) — retry with backoff; never parallelise. Lists: max 1-100 (default 20), page = nextPage token, filters=<field>:<op>:<value>, sort=<field>:asc|desc; responses {results[], nextPage, prevPage}. Money is a decimal number in the organization's base currency; times are ISO-8601 UTC; dates YYYY-MM-DD. Apps created with the \"Accounting data access\" scope cannot create payments or touch funding accounts (403 / BDC error); \"Full access\" apps can, but payments still need an MFA-trusted session. Production: real money and real vendors — every write here is live. billcom.js commands: `health`, `whoami`, `org`, `vendors list|get|create|update|archive`, `bills list|get|create|update|archive|approve|pending-approvals`, `invoices list|get|create|update`, `customers list|get`, `payments list|get|create`, `received-payments list|get`, `vendor-credits list|get`, `credit-memos list|get`, `accounts list`, `classifications <kind> list`, `documents list|get|upload`, `funding-accounts list`, `users list`, `recurring-bills list`.",
       "baseUrl": "https://gateway.prod.bill.com",
       "auth": {
         "type": "loginExchange",
-        "description": "Login exchange performed by mbx-proxy: the vaulted billcom-username + billcom-password + billcom-organization-id + billcom-dev-key are POSTed as JSON {username, password, organizationId, devKey} to /connect/v3/login on the route host (https://gateway.prod.bill.com); the 200 response's sessionId is cached per credential and injected as the `sessionId` header (raw value, not Bearer). BILL returns no expiry, so the token is kept for defaultTtlSeconds 1800 and refreshed refreshSkewSeconds 300 before that (BILL expires idle sessions after 35 minutes) and once on an upstream 401. A login failure whose JSON array has code BDC_1101 (username/password) or BDC_1102 (developer key) is a bad credential (structured credential_rejected 401 to the agent). additionalHeaders injects the vaulted devKey as the `devKey` header on every call (connection field devKey). Resolved organization → user → global: the org's Bill.com Connection serves every member.",
-        "headerName": "sessionId",
-        "template": "{{secret}}",
+        "description": "OAuth2 client_credentials performed by mbx-proxy: the vaulted billcom-client-id + billcom-client-secret are POSTed as application/x-www-form-urlencoded grant_type=client_credentials&client_id=…&client_secret=… (the proxy's defaults for an OAuth grant: bodyFormat form, clientAuth body) to https://auth.bill.com/authx/token; the 200 response's access_token (tokenPath default for OAuth grants) is cached per credential for expires_in (3600 s, read by default), refreshed refreshSkewSeconds 300 before expiry and once on an upstream 401, and injected as `Authorization: Bearer <token>`. A token-endpoint 400/401 (invalid_client: expired secret, deactivated app, or credentials from the other environment) surfaces as a structured credential_rejected 401 to the agent. This route group is provisioned only for connections whose `environment` field is production (or blank). Resolved organization → user → global: the org's Bill.com Connection serves every member.",
+        "headerName": "Authorization",
+        "template": "Bearer {{secret}}",
         "resolveOrder": [
           "organization",
           "user",
           "global"
         ],
         "loginExchange": {
-          "loginPath": "/connect/v3/login",
-          "method": "POST",
-          "bodyTemplate": {
-            "username": "{{username}}",
-            "password": "{{password}}",
-            "organizationId": "{{organizationId}}",
-            "devKey": "{{devKey}}"
-          },
+          "grant": "client_credentials",
+          "tokenUrl": "https://auth.bill.com/authx/token",
           "fields": {
-            "username": "billcom-username",
-            "password": "billcom-password",
-            "organizationId": "billcom-organization-id",
-            "devKey": "billcom-dev-key"
+            "clientId": "billcom-client-id",
+            "clientSecret": "billcom-client-secret"
           },
-          "successStatus": [
-            200
-          ],
-          "tokenPath": "sessionId",
-          "defaultTtlSeconds": 1800,
-          "refreshSkewSeconds": 300,
-          "badCredentials": {
-            "codePath": "0.code",
-            "codes": [
-              "BDC_1101",
-              "BDC_1102"
-            ]
-          }
-        },
-        "additionalHeaders": [
-          {
-            "headerName": "devKey",
-            "secretName": "billcom-dev-key",
-            "connectionField": "devKey",
-            "template": "{{secret}}"
-          }
-        ]
+          "refreshSkewSeconds": 300
+        }
       },
       "endpoints": [
         {
@@ -109,7 +71,7 @@
         {
           "method": "GET",
           "path": "/connect/v3/login/session",
-          "description": "Who am I: {organizationId, userId, mfaStatus} of the current API session (the proxy's exchanged sessionId). Use it first to confirm the connection and learn the organizationId for /organizations/{organizationId}."
+          "description": "Who am I: {organizationId, userId, mfaStatus} of the current API session. Documented for sessionId logins; UNVERIFIED whether it answers for an OAuth Bearer token — if it 401s/404s while other reads work, use GET /organizations/{organizationId} with the organizationId from BILL instead. Use it first to confirm the connection and learn the organizationId."
         },
         {
           "method": "GET",
@@ -289,7 +251,7 @@
         {
           "method": "GET",
           "path": "/connect/v3/documents/bills/{billId}",
-          "description": "Documents attached to one bill: {results[{id, name, createdTime, downloadLink}], nextPage, prevPage} (query max, page). The downloadLink is fetched with GET + the sessionId header — through the proxy, send sessionId: proxy-internal."
+          "description": "Documents attached to one bill: {results[{id, name, createdTime, downloadLink}], nextPage, prevPage} (query max, page). The downloadLink is fetched with GET + the same Authorization: Bearer proxy-internal header through the proxy."
         },
         {
           "method": "GET",
@@ -321,59 +283,32 @@
           "path": "/connect/v3/recurringbills",
           "description": "Recurring bill templates: same list query / envelope. vendorId, schedule, amount, nextDueDate, billLineItems[]."
         }
-      ]
+      ],
+      "environment": "production"
     },
     {
       "group": "BILL v3 API (sandbox)",
-      "description": "BILL (Bill.com) v3 API on the sandbox gateway https://gateway.stage.bill.com — JSON over HTTPS for an organization's accounts payable (vendors, bills, approvals, payments, vendor credits) and accounts receivable (customers, invoices, received payments, credit memos), plus chart of accounts / classifications, documents, funding accounts and users. baseUrl is host-only so the proxy route matches at CONNECT time; every path carries /connect/v3. Auth: mbx-proxy performs the login exchange (POST /connect/v3/login from the vaulted username + password + organizationId + devKey → sessionId, cached 30 min) and injects the `sessionId` header, plus the vaulted devKey as the `devKey` header — send `sessionId: proxy-internal` and `devKey: proxy-internal`. Errors are a JSON ARRAY of {timestamp, code BDC_xxxx, severity, category, message} with a real HTTP status. Rate limits per developer key: 20,000 calls / hour (BDC_1144), 200 logins / hour, 3 concurrent requests per organization (BDC_1322) — retry with backoff; never parallelise. Lists: max 1-100 (default 20), page = nextPage token, filters=<field>:<op>:<value>, sort=<field>:asc|desc; responses {results[], nextPage, prevPage}. Money is a decimal number in the organization's base currency; times are ISO-8601 UTC; dates YYYY-MM-DD. Sandbox: a separate BILL organization with its own users, organization ID and developer key; payments are simulated. A connection whose API host is https://gateway.stage.bill.com serves this group. billcom.js commands: `health`, `whoami`, `org`, `vendors list|get|create|update|archive`, `bills list|get|create|update|archive|approve|pending-approvals`, `invoices list|get|create|update`, `customers list|get`, `payments list|get|create`, `received-payments list|get`, `vendor-credits list|get`, `credit-memos list|get`, `accounts list`, `classifications <kind> list`, `documents list|get|upload`, `funding-accounts list`, `users list`, `recurring-bills list`.",
+      "description": "BILL (Bill.com) v3 API on the sandbox gateway https://gateway.stage.bill.com — JSON over HTTPS for an organization's accounts payable (vendors, bills, approvals, payments, vendor credits) and accounts receivable (customers, invoices, received payments, credit memos), plus chart of accounts / classifications, documents, funding accounts and users. baseUrl is host-only so the proxy route matches at CONNECT time; every path carries /connect/v3. Auth: mbx-proxy mints the access token from the vaulted Client ID + Client Secret (OAuth2 client_credentials at https://auth.stage.bill.com/authx/token, 1-hour token) and injects `Authorization: Bearer <token>` — send `Authorization: Bearer proxy-internal`; there are no devKey / sessionId headers. Errors are a JSON ARRAY of {timestamp, code BDC_xxxx, severity, category, message} with a real HTTP status. Rate limits: 20,000 calls / hour per app (BDC_1144), 3 concurrent requests per organization (BDC_1322) — retry with backoff; never parallelise. Lists: max 1-100 (default 20), page = nextPage token, filters=<field>:<op>:<value>, sort=<field>:asc|desc; responses {results[], nextPage, prevPage}. Money is a decimal number in the organization's base currency; times are ISO-8601 UTC; dates YYYY-MM-DD. Apps created with the \"Accounting data access\" scope cannot create payments or touch funding accounts (403 / BDC error); \"Full access\" apps can, but payments still need an MFA-trusted session. Sandbox: simulated organization, no real money; credentials created in production do not work here. billcom.js commands: `health`, `whoami`, `org`, `vendors list|get|create|update|archive`, `bills list|get|create|update|archive|approve|pending-approvals`, `invoices list|get|create|update`, `customers list|get`, `payments list|get|create`, `received-payments list|get`, `vendor-credits list|get`, `credit-memos list|get`, `accounts list`, `classifications <kind> list`, `documents list|get|upload`, `funding-accounts list`, `users list`, `recurring-bills list`.",
       "baseUrl": "https://gateway.stage.bill.com",
       "auth": {
         "type": "loginExchange",
-        "description": "Login exchange performed by mbx-proxy: the vaulted billcom-username + billcom-password + billcom-organization-id + billcom-dev-key are POSTed as JSON {username, password, organizationId, devKey} to /connect/v3/login on the route host (https://gateway.stage.bill.com); the 200 response's sessionId is cached per credential and injected as the `sessionId` header (raw value, not Bearer). BILL returns no expiry, so the token is kept for defaultTtlSeconds 1800 and refreshed refreshSkewSeconds 300 before that (BILL expires idle sessions after 35 minutes) and once on an upstream 401. A login failure whose JSON array has code BDC_1101 (username/password) or BDC_1102 (developer key) is a bad credential (structured credential_rejected 401 to the agent). additionalHeaders injects the vaulted devKey as the `devKey` header on every call (connection field devKey). Resolved organization → user → global: the org's Bill.com Connection serves every member.",
-        "headerName": "sessionId",
-        "template": "{{secret}}",
+        "description": "OAuth2 client_credentials performed by mbx-proxy: the vaulted billcom-client-id + billcom-client-secret are POSTed as application/x-www-form-urlencoded grant_type=client_credentials&client_id=…&client_secret=… (the proxy's defaults for an OAuth grant: bodyFormat form, clientAuth body) to https://auth.stage.bill.com/authx/token; the 200 response's access_token (tokenPath default for OAuth grants) is cached per credential for expires_in (3600 s, read by default), refreshed refreshSkewSeconds 300 before expiry and once on an upstream 401, and injected as `Authorization: Bearer <token>`. A token-endpoint 400/401 (invalid_client: expired secret, deactivated app, or credentials from the other environment) surfaces as a structured credential_rejected 401 to the agent. This route group is provisioned only for connections whose `environment` field is sandbox. Resolved organization → user → global: the org's Bill.com Connection serves every member.",
+        "headerName": "Authorization",
+        "template": "Bearer {{secret}}",
         "resolveOrder": [
           "organization",
           "user",
           "global"
         ],
         "loginExchange": {
-          "loginPath": "/connect/v3/login",
-          "method": "POST",
-          "bodyTemplate": {
-            "username": "{{username}}",
-            "password": "{{password}}",
-            "organizationId": "{{organizationId}}",
-            "devKey": "{{devKey}}"
-          },
+          "grant": "client_credentials",
+          "tokenUrl": "https://auth.stage.bill.com/authx/token",
           "fields": {
-            "username": "billcom-username",
-            "password": "billcom-password",
-            "organizationId": "billcom-organization-id",
-            "devKey": "billcom-dev-key"
+            "clientId": "billcom-client-id",
+            "clientSecret": "billcom-client-secret"
           },
-          "successStatus": [
-            200
-          ],
-          "tokenPath": "sessionId",
-          "defaultTtlSeconds": 1800,
-          "refreshSkewSeconds": 300,
-          "badCredentials": {
-            "codePath": "0.code",
-            "codes": [
-              "BDC_1101",
-              "BDC_1102"
-            ]
-          }
-        },
-        "additionalHeaders": [
-          {
-            "headerName": "devKey",
-            "secretName": "billcom-dev-key",
-            "connectionField": "devKey",
-            "template": "{{secret}}"
-          }
-        ]
+          "refreshSkewSeconds": 300
+        }
       },
       "endpoints": [
         {
@@ -384,7 +319,7 @@
         {
           "method": "GET",
           "path": "/connect/v3/login/session",
-          "description": "Who am I: {organizationId, userId, mfaStatus} of the current API session (the proxy's exchanged sessionId). Use it first to confirm the connection and learn the organizationId for /organizations/{organizationId}."
+          "description": "Who am I: {organizationId, userId, mfaStatus} of the current API session. Documented for sessionId logins; UNVERIFIED whether it answers for an OAuth Bearer token — if it 401s/404s while other reads work, use GET /organizations/{organizationId} with the organizationId from BILL instead. Use it first to confirm the connection and learn the organizationId."
         },
         {
           "method": "GET",
@@ -564,7 +499,7 @@
         {
           "method": "GET",
           "path": "/connect/v3/documents/bills/{billId}",
-          "description": "Documents attached to one bill: {results[{id, name, createdTime, downloadLink}], nextPage, prevPage} (query max, page). The downloadLink is fetched with GET + the sessionId header — through the proxy, send sessionId: proxy-internal."
+          "description": "Documents attached to one bill: {results[{id, name, createdTime, downloadLink}], nextPage, prevPage} (query max, page). The downloadLink is fetched with GET + the same Authorization: Bearer proxy-internal header through the proxy."
         },
         {
           "method": "GET",
@@ -596,15 +531,16 @@
           "path": "/connect/v3/recurringbills",
           "description": "Recurring bill templates: same list query / envelope. vendorId, schedule, amount, nextDueDate, billLineItems[]."
         }
-      ]
+      ],
+      "environment": "sandbox"
     }
   ],
   "requiredConnections": [
     {
-      "requirementSlug": "login",
-      "displayName": "Bill.com API user login + developer key",
-      "description": "Sign-in email + password of a dedicated BILL API user, the BILL organization ID (begins with 008) and the organization's AP & AR developer key (devKey), all from BILL → Settings → Integrations → Manage Developer Keys / Users. MarvinOS vaults them as an organization Connection and exchanges them for a BILL sessionId via POST /connect/v3/login at call time, injecting the sessionId and devKey headers; the password, devKey and session are never visible to the agent. Optional baseUrl selects production (default https://gateway.prod.bill.com) or sandbox (https://gateway.stage.bill.com); this skill's routes cover both hosts and the login simply fails on the wrong one.",
-      "connectionAuthenticationType": "basic",
+      "requirementSlug": "api-key",
+      "displayName": "Bill.com OAuth client credentials (Client ID + Client Secret)",
+      "description": "Client ID + Client Secret of a BILL developer app (BILL web app → Profile icon → Connected apps → Create app; scope \"Full access to my BILL org(s)\" or \"Accounting data access\"; admin role required, secret shown once, expires after 2 years). MarvinOS vaults them as an organization Connection and exchanges them for a 1-hour access token (POST https://auth.bill.com/authx/token, grant_type=client_credentials, form body) at call time, injecting Authorization: Bearer; the secret and the token are never visible to the agent. The optional non-secret `environment` field selects the gateway: blank/production (default) keeps gateway.prod.bill.com + auth.bill.com; sandbox routes the connection to gateway.stage.bill.com + auth.stage.bill.com (a separate sandbox app). Legacy devKey / sessionId logins are not used.",
+      "connectionAuthenticationType": "api_key",
       "providerKey": "billcom",
       "fieldShape": {
         "fields": [
@@ -615,36 +551,22 @@
             "sensitive": false
           },
           {
-            "name": "username",
-            "label": "Username (API user email)",
+            "name": "clientId",
+            "label": "Client ID",
             "required": true,
             "sensitive": false,
-            "secretName": "billcom-username"
+            "secretName": "billcom-client-id"
           },
           {
-            "name": "password",
-            "label": "Password",
+            "name": "clientSecret",
+            "label": "Client Secret",
             "required": true,
             "sensitive": true,
-            "secretName": "billcom-password"
+            "secretName": "billcom-client-secret"
           },
           {
-            "name": "organizationId",
-            "label": "Organization ID",
-            "required": true,
-            "sensitive": false,
-            "secretName": "billcom-organization-id"
-          },
-          {
-            "name": "devKey",
-            "label": "Developer key (devKey)",
-            "required": true,
-            "sensitive": true,
-            "secretName": "billcom-dev-key"
-          },
-          {
-            "name": "baseUrl",
-            "label": "API host",
+            "name": "environment",
+            "label": "Environment (production or sandbox)",
             "required": false,
             "sensitive": false
           }

@@ -61,11 +61,12 @@ test("resolveBaseUrl: production default, sandbox forms normalised, anything els
 // headers / url — the sentinels are the only credentials ever sent
 // ---------------------------------------------------------------------------
 
-test("baseHeaders: sessionId + devKey proxy-internal sentinels (no Authorization), JSON accept, descriptive User-Agent", () => {
+test("baseHeaders: Authorization: Bearer proxy-internal sentinel only (no devKey / sessionId), JSON accept, descriptive User-Agent", () => {
   const h = bc.baseHeaders();
-  assert.equal(h.sessionId, "proxy-internal");
-  assert.equal(h.devKey, "proxy-internal");
-  assert.equal(h.Authorization, undefined);
+  assert.equal(h.Authorization, "Bearer proxy-internal");
+  assert.equal(h.sessionId, undefined);
+  assert.equal(h.devKey, undefined);
+  assert.deepEqual(Object.keys(h).sort(), ["Accept", "Authorization", "User-Agent"]);
   assert.equal(h.Accept, "application/json");
   assert.match(h["User-Agent"], /MarvinOS-BillCom/);
   assert.equal(bc.PRODUCTION_API, "https://gateway.prod.bill.com/connect/v3");
@@ -155,9 +156,9 @@ test("request: retries 429 then succeeds, honouring Retry-After via injected sle
   assert.deepEqual(res.body, { results: [], nextPage: null });
   assert.deepEqual(sleeps, [2000]);
   assert.equal(calls[0].url, "https://gateway.prod.bill.com/connect/v3/vendors?max=100");
-  assert.equal(calls[0].init.headers.sessionId, "proxy-internal");
-  assert.equal(calls[0].init.headers.devKey, "proxy-internal");
-  assert.equal(calls[0].init.headers.Authorization, undefined);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer proxy-internal");
+  assert.equal(calls[0].init.headers.sessionId, undefined);
+  assert.equal(calls[0].init.headers.devKey, undefined);
 });
 
 test("request: baseUrl is injectable (sandbox); gives up after maxAttempts on 5xx", async () => {
@@ -289,9 +290,13 @@ test("paginate --all: bounded by maxPages (truncated + resume token), starts fro
 
 test("classifyFailure: 401/407/BDC_1109/1101/1102 → 4, 429/5xx/BDC_1144 → 6, BDC_1361/403/404/400 → 1 with guidance", () => {
   assert.equal(bc.classifyFailure({ status: 407 }).code, 4);
-  assert.equal(bc.classifyFailure({ status: 401 }).code, 4);
+  const unauth = bc.classifyFailure({ status: 401 });
+  assert.equal(unauth.code, 4);
+  assert.match(unauth.note, /Client ID \+ Client Secret/);
+  assert.match(unauth.note, /2 years/);
+  assert.doesNotMatch(unauth.note, /developer key|password/);
   assert.equal(bc.classifyFailure({ status: 400, body: BDC("BDC_1109") }).code, 4);
-  assert.match(bc.classifyFailure({ status: 400, body: BDC("BDC_1101") }).note, /username \/ password/);
+  assert.match(bc.classifyFailure({ status: 400, body: BDC("BDC_1101") }).note, /legacy login error/);
   assert.equal(bc.classifyFailure({ status: 400, body: BDC("BDC_1102") }).code, 4);
   assert.equal(bc.classifyFailure({ status: 429 }).code, 6);
   assert.equal(bc.classifyFailure({ status: 502 }).code, 6);
@@ -301,7 +306,9 @@ test("classifyFailure: 401/407/BDC_1109/1101/1102 → 4, 429/5xx/BDC_1144 → 6,
   const mfa = bc.classifyFailure({ status: 400, body: BDC("BDC_1361") });
   assert.equal(mfa.code, 1);
   assert.match(mfa.note, /MFA/);
-  assert.match(bc.classifyFailure({ status: 403, body: BDC("BDC_1150") }).note, /permission/);
+  const forbidden = bc.classifyFailure({ status: 403, body: BDC("BDC_1150") });
+  assert.match(forbidden.note, /Accounting data access/);
+  assert.match(forbidden.note, /permission/);
   assert.equal(bc.classifyFailure({ status: 404 }).code, 1);
   assert.equal(bc.classifyFailure({ status: 400, body: BDC("BDC_1100") }).code, 1);
   assert.equal(bc.classifyFailure({ status: 422 }).code, 1);
@@ -352,8 +359,9 @@ test("cli: --dry-run previews the exact request without sending (and without --a
   assert.equal(out.dryRun, true);
   assert.equal(out.method, "POST");
   assert.equal(out.url, "https://gateway.prod.bill.com/connect/v3/bill-approvals/actions");
-  assert.equal(out.headers.sessionId, "proxy-internal");
-  assert.equal(out.headers.devKey, "proxy-internal");
+  assert.equal(out.headers.Authorization, "Bearer proxy-internal");
+  assert.equal(out.headers.sessionId, undefined);
+  assert.equal(out.headers.devKey, undefined);
   assert.equal(out.headers["Content-Type"], "application/json");
   assert.deepEqual(out.body, [{ billId: "00n1", action: "DENY", comment: "wrong amount" }, { billId: "00n2", action: "DENY", comment: "wrong amount" }]);
 
