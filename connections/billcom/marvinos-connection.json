@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "handEdited": true,
+  "providerKey": "billcom",
+  "displayName": "Bill.com",
+  "docsUrl": "https://developer.bill.com/reference/login",
+  "methods": [
+    {
+      "id": "login",
+      "authType": "basic",
+      "audience": "admin",
+      "label": "Bill.com API user login + developer key",
+      "steps": [
+        "In BILL (app.bill.com), create a dedicated API user for Marvin (Settings → Users → Add user) with the AP / AR permissions Marvin should have — a service user keeps activity attributable and a personal password change does not break the connection. Note: MFA-protected operations (creating payments, enabling vendor auto-pay, adding bank accounts) need an MFA-trusted session, which this login cannot establish — leave those to a person",
+        "Generate (or copy) the organization's AP & AR developer key: Settings → Integrations → Manage Developer Keys → Generate developer key (accept the developer terms; it takes up to a minute). The organization ID (begins with 008) is shown at the bottom of the same page",
+        "Open the Bill.com App page in MarvinOS and click Connect. Enter a label (e.g. Production or Sandbox), the API user's sign-in email as Username, its Password, the Organization ID and the Developer key, then Save — MarvinOS vaults all four and signs in to BILL on Marvin's behalf; Marvin never sees the password, the devKey or the session",
+        "Leave API host blank for production (https://gateway.prod.bill.com). For a BILL sandbox organization (developer.bill.com → Sandbox onboarding) enter https://gateway.stage.bill.com and use the sandbox user, organization ID and developer key — sandbox and production share no data",
+        "Never paste any of these values into chat: the only place they go is this Connect form"
+      ],
+      "fields": [
+        {
+          "name": "label",
+          "label": "Connection label",
+          "sensitive": false,
+          "required": true,
+          "where": "Your choice — name it after the BILL organization / environment this login belongs to (e.g. Production, Sandbox).",
+          "format": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$",
+          "helper": "Production and sandbox logins reach different BILL organizations. The label is how Marvin and the Data page tell connections apart.",
+          "placeholder": "Production"
+        },
+        {
+          "name": "username",
+          "label": "Username (API user email)",
+          "sensitive": false,
+          "required": true,
+          "where": "The email address the dedicated BILL API user signs in to app.bill.com with.",
+          "format": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+          "helper": "Sent by the platform only to POST /connect/v3/login together with the password, organization ID and developer key. Never injected on API calls.",
+          "placeholder": "marvin-api@acme.com"
+        },
+        {
+          "name": "password",
+          "label": "Password",
+          "sensitive": true,
+          "required": true,
+          "where": "The BILL password of that API user. MarvinOS sends it only to POST /connect/v3/login to obtain a sessionId; it is never stored anywhere but the vault.",
+          "helper": "Exchanged by the platform for a BILL API session (sessionId) that is cached for 30 minutes and re-created automatically; BILL expires a session after 35 minutes of inactivity. The sessionId itself is never persisted. A BDC_1101 error means the username / password do not match (or belong to the other environment)."
+        },
+        {
+          "name": "organizationId",
+          "label": "Organization ID",
+          "sensitive": false,
+          "required": true,
+          "where": "BILL web app → Settings → Integrations → Manage Developer Keys — the organization ID is printed at the bottom of that page (it begins with 008).",
+          "format": "^008[A-Za-z0-9]{10,}$",
+          "helper": "Identifies the BILL organization the API user signs in to. Sent only in the login body.",
+          "placeholder": "008XXXXXXXXXXXXXXXX"
+        },
+        {
+          "name": "devKey",
+          "label": "Developer key (devKey)",
+          "sensitive": true,
+          "required": true,
+          "where": "BILL web app → Settings → Integrations → Manage Developer Keys → Generate developer key (sandbox keys come from the sandbox organization's own page).",
+          "format": "^[A-Za-z0-9._-]{8,}$",
+          "helper": "The organization's AP & AR developer key. Sent in the login body and injected by the platform as the `devKey` header on every API call. BDC_1102 means the key is invalid or belongs to the other environment. Rate limits are per developer key: 20,000 calls per hour, 200 logins per hour, 3 concurrent requests per organization."
+        },
+        {
+          "name": "baseUrl",
+          "label": "API host",
+          "sensitive": false,
+          "required": false,
+          "where": "Leave blank for production (https://gateway.prod.bill.com). BILL's sandbox gateway is https://gateway.stage.bill.com — use it only with a sandbox user, organization ID and developer key.",
+          "format": "^https://gateway\\.(prod|stage)\\.bill\\.com/?$",
+          "placeholder": "https://gateway.prod.bill.com",
+          "helper": "Defaults to https://gateway.prod.bill.com (production). Set https://gateway.stage.bill.com for a BILL sandbox organization. The skill reaches both hosts and uses whichever the login belongs to; the data-sync adapter reads this field."
+        }
+      ],
+      "connectedAs": "BILL organization ID",
+      "reconnect": "api_key",
+      "test": {
+        "method": "POST",
+        "path": "/connect/v3/login",
+        "baseUrl": "https://gateway.prod.bill.com",
+        "expect": {
+          "status": 200,
+          "note": "Login exchange: JSON body {username, password, organizationId, devKey}; 200 with {sessionId, organizationId, userId, trusted} = healthy; a 4xx JSON array with code BDC_1101 (username/password) or BDC_1102 (developer key) = bad credentials. The recipe test slot carries no body, so the probe is performed by the proxy's login exchange (connection-recipe-probe skips login_exchange connections as test_unsupported_auth), not a generic GET probe. For a sandbox connection the host is https://gateway.stage.bill.com."
+        }
+      }
+    }
+  ],
+  "sharing": {
+    "default": "organization",
+    "allowed": [
+      "organization",
+      "user"
+    ]
+  },
+  "agentGuidance": "Connecting Bill.com means an org admin saving four values on the Bill.com App page in MarvinOS (or through a vault link Marvin sends): the sign-in email and password of a dedicated BILL API user, the organization ID (begins with 008; BILL → Settings → Integrations → Manage Developer Keys, bottom of the page) and the AP & AR developer key from that same page. Tell the user exactly where each value lives and never ask them to paste any of them into chat. The platform exchanges them for a BILL sessionId (POST /connect/v3/login) and injects `sessionId` + `devKey` headers on every call; Marvin never sees the password, the devKey or the session. Production (https://gateway.prod.bill.com) and sandbox (https://gateway.stage.bill.com) are separate organizations with separate users and keys — the optional API host field says which one; ask which the user wants and label the connection accordingly. One login covers the whole organization, so it is normally shared with the organization — check whether a teammate already connected it before asking for a new one. BILL errors are a JSON array of {timestamp, code (BDC_xxxx), severity, category, message}: BDC_1101 = username/password wrong (fix is Update on the same App page), BDC_1102 = developer key invalid, BDC_1109 = session invalid (the proxy re-logs in once; if it persists, reconnect), BDC_1361 = untrusted session (the operation needs an MFA-trusted session — creating payments, vendor auto-pay, bank accounts — which an API login cannot provide; a person must do it in BILL), BDC_1144 = hourly rate limit (20,000 per developer key per hour — wait for the next hour), BDC_1322 = concurrency limit (3 per organization — retry with backoff). BILL now recommends OAuth client credentials over developer keys; existing devKey logins keep working until BILL announces a deprecation."
+}

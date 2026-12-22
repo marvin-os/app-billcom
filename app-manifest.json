@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 2,
+  "slug": "billcom",
+  "name": "Bill.com",
+  "description": "BILL (Bill.com) AP/AR in Marvin — read vendors, bills, invoices, customers, payments, received payments, vendor credits, credit memos, chart of accounts and classifications, documents, funding accounts and users through the BILL v3 API; create / update / archive vendors and bills, create / update invoices, approve or deny bills, create payments and upload bill documents (all confirm-first). Also a read-only data source: vendors, bills, invoices, customers, payments, received payments, vendor credits, credit memos, chart of accounts and bill documents replicate into the warehouse.",
+  "version": "0.1.0",
+  "category": "INTEGRATION",
+  "kind": "integration",
+  "logoUrl": "https://www.google.com/s2/favicons?domain=bill.com&sz=64",
+  "isPublished": true,
+  "isActive": true,
+  "allowedAuthModes": [
+    "shared",
+    "per_user"
+  ],
+  "defaultAuthMode": "shared",
+  "dataSources": [
+    {
+      "source": "billcom",
+      "connectionProviderKey": "billcom",
+      "engine": "declared"
+    }
+  ],
+  "ownerOrg": {
+    "slug": "billcom",
+    "name": "Bill.com",
+    "description": "Bill.com — seeded provider organization for the Bill.com App bundle.",
+    "logoUrl": "https://www.google.com/s2/favicons?domain=bill.com&sz=64",
+    "isPublic": true,
+    "isActive": true
+  },
+  "skills": [
+    {
+      "name": "billcom",
+      "enabledByDefault": false,
+      "tags": [
+        "integration",
+        "finance",
+        "accounts-payable",
+        "accounts-receivable",
+        "bills",
+        "invoices",
+        "payments"
+      ]
+    }
+  ],
+  "authenticationMethods": [
+    {
+      "type": "API_KEY",
+      "description": "One org-level credential set entered on the Bill.com App page: the login of a dedicated BILL API user (username = sign-in email, password), the BILL organization ID (begins with 008; Settings → Integrations → Manage Developer Keys, bottom of the page) and the AP & AR developer key (devKey, same page). All four are vaulted as a `basic` Connection and exchanged for a sessionId via POST /connect/v3/login by the platform (mbx-proxy for the skill's routes: `sessionId` + `devKey` headers injected on the wire). No static API key exists on the BILL side for this login method — the platform models a login pair as API_KEY exactly as the OnTop / RetailReady apps do, so there is no single secretName. The agent never sees the password, the devKey or the sessionId. BILL now recommends OAuth client credentials (POST https://auth.bill.com/authx/token) over devKey logins; see README."
+    }
+  ]
+}

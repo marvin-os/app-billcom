@@ -1,0 +1,113 @@
+{
+  "_note": "PROPOSED — auth.scheme \"loginExchange\" is NOT yet in core's source-declaration-schema.js (today: basic, bearer, header, query only) nor in data-ingestion/native/declared.py. BILL has no static credential: the vaulted username + password + organizationId + devKey must be POSTed to {baseUrl}/login and the returned sessionId sent as the `sessionId` header (plus devKey as the `devKey` header) on every read. The block below mirrors mbx-proxy's LoginExchangeAuthRule (login-exchange.ts) one-to-one so the core change is a transcription; until it lands this declaration is rejected by the platform and sync stays off (the skill is unaffected). See README → 'Data sync — core change required'. scripts/validate.js in this repo accepts the scheme as a clearly labelled extension.",
+  "version": 1,
+  "source": "billcom",
+  "connectionProviderKey": "billcom",
+  "baseUrl": "https://gateway.prod.bill.com/connect/v3",
+  "auth": {
+    "scheme": "loginExchange",
+    "loginPath": "/login",
+    "method": "POST",
+    "bodyTemplate": {
+      "username": "fields.username",
+      "password": "fields.password",
+      "organizationId": "fields.organizationId",
+      "devKey": "fields.devKey"
+    },
+    "successStatus": [200],
+    "tokenPath": "sessionId",
+    "header": "sessionId",
+    "template": "{{secret}}",
+    "defaultTtlSeconds": 1800,
+    "refreshSkewSeconds": 300,
+    "badCredentials": {
+      "codePath": "0.code",
+      "codes": ["BDC_1101", "BDC_1102"]
+    },
+    "additionalHeaders": [
+      {
+        "name": "devKey",
+        "value": "fields.devKey"
+      }
+    ]
+  },
+  "defaults": {
+    "pagination": {
+      "style": "cursor",
+      "cursorParam": "page",
+      "cursorAt": "/nextPage",
+      "sizeParam": "max",
+      "size": 100
+    }
+  },
+  "limits": {
+    "maxInFlight": 2,
+    "requestsPerSecond": 4
+  },
+  "resources": [
+    {
+      "name": "vendors",
+      "path": "/vendors",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "bills",
+      "path": "/bills",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "invoices",
+      "path": "/invoices",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "customers",
+      "path": "/customers",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "payments",
+      "path": "/payments",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "received_payments",
+      "path": "/receivable-payments",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "vendor_credits",
+      "path": "/vendor-credits",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "credit_memos",
+      "path": "/credit-memos",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "accounts",
+      "path": "/classifications/chart-of-accounts",
+      "primaryKey": "id",
+      "recordsAt": "/results"
+    },
+    {
+      "name": "bill_documents",
+      "path": "/documents/bills/{parent.id}",
+      "primaryKey": "id",
+      "recordsAt": "/results",
+      "parent": {
+        "resource": "bills",
+        "field": "id"
+      }
+    }
+  ]
+}
